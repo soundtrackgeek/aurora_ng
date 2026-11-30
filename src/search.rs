@@ -434,14 +434,15 @@ fn parse_number(value: &str, field: Field) -> Result<u32, String> {
     }
 }
 
-/// `cr:80` means 0–80; `love:1` and `single:1` mean one or more; `0` means none.
+/// `cr:85` is exact (85% only; use `cr:..85` or `cr:0..85` for 0–85%); `love:1`
+/// and `single:1` mean one or more; `0` means none.
 fn parse_number_range(value: &str, field: Field) -> Result<(Option<u32>, Option<u32>), String> {
     let value = value.trim();
     let name = number_label(field);
     let Some((raw_from, raw_to)) = value.split_once("..") else {
         let number = parse_number(value, field)?;
         return match field {
-            Field::Completeness => Ok((Some(0), Some(number))),
+            Field::Completeness => Ok((Some(number), Some(number))),
             _ if number == 0 => Ok((Some(0), Some(0))),
             _ if number == 1 => Ok((Some(1), None)),
             _ => Err(format!(
@@ -2369,12 +2370,28 @@ mod tests {
 
     #[test]
     fn number_shorthands() {
-        let cr = parse("cr:80").unwrap();
+        let cr = parse("cr:85").unwrap();
         assert_eq!(
             cr.groups[0].alternatives[0].matcher,
             Match::Completeness {
+                from: Some(85),
+                to: Some(85)
+            }
+        );
+        let up_to = parse("cr:..85").unwrap();
+        assert_eq!(
+            up_to.groups[0].alternatives[0].matcher,
+            Match::Completeness {
+                from: None,
+                to: Some(85)
+            }
+        );
+        let zero_to = parse("cr:0..85").unwrap();
+        assert_eq!(
+            zero_to.groups[0].alternatives[0].matcher,
+            Match::Completeness {
                 from: Some(0),
-                to: Some(80)
+                to: Some(85)
             }
         );
         let love = parse("love=1").unwrap();
@@ -2385,6 +2402,12 @@ mod tests {
                 to: None
             }
         );
+
+        let connection = catalog();
+        assert_eq!(ids(&connection, "cr:100"), ["bj", "full"]);
+        assert_eq!(ids(&connection, "cr:50"), ["blade", "jbj"]);
+        assert_eq!(ids(&connection, "cr:85"), Vec::<String>::new());
+        assert_eq!(ids(&connection, "cr:..85"), ids(&connection, "cr:0..85"));
     }
 
     #[test]

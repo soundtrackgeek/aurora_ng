@@ -2,6 +2,12 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.31.1] - 2026-11-30
+
+### Changed
+
+- `cr:` with a single percentage now matches that exact rating completeness (`cr:100` matches only 100% rated albums, `cr:85` only 85%). Use `cr:..85` or `cr:0..85` for 0–85%.
+
 ## [0.31.0] - 2026-11-27
 
 ### Added
