@@ -142,14 +142,14 @@ enum UpdateState {
     Failed(String),
 }
 
-/// The albums a search found (`None` for every album), and every album's
-/// sound descriptor when it groups by sound.
-/// The matching album ids, `group:sound`'s descriptors and `sort:vibe`'s scores.
+/// The matching album ids, `group:sound`'s descriptors, `sort:vibe`'s scores,
+/// and TMDB credit / book grouping labels when requested.
 type SearchResult = Result<
     (
         Option<HashSet<String>>,
         Option<HashMap<String, u8>>,
         Option<crate::vibe::Scores>,
+        Option<HashMap<String, String>>,
     ),
     String,
 >;
@@ -816,11 +816,16 @@ impl AuroraApp {
         let wants_sound = view
             .group
             .is_some_and(|group| group.field == search::GroupField::Sound);
+        // `group:actor` / `group:director` / etc. read TMDB score credits on demand.
+        let credit_group_field = view
+            .group
+            .map(|group| group.field)
+            .filter(|field| field.is_score_credit());
         // `sort:vibe` ranks by the search's first `vibe:` description.
         let vibe = (view.sort == Some(search::Sort::Vibe))
             .then(|| parsed.vibes().first().map(|text| (*text).to_owned()))
             .flatten();
-        if parsed.is_empty() && !wants_sound {
+        if parsed.is_empty() && !wants_sound && credit_group_field.is_none() {
             // Nothing to filter, though there may be a sort or group.
             self.search_state = SearchState::Idle;
             if !query.is_empty() {
@@ -850,7 +855,10 @@ impl AuroraApp {
             };
             let sound = wants_sound.then(|| catalog.sound_tops()).transpose()?;
             let vibe = vibe.map(|text| catalog.vibe_scores(&text)).transpose()?;
-            Ok((ids, sound, vibe))
+            let credit_group = credit_group_field
+                .map(|field| catalog.score_credit_group_labels(field))
+                .transpose()?;
+            Ok((ids, sound, vibe, credit_group))
         });
         self.search_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -874,7 +882,7 @@ impl AuroraApp {
         self.search_interrupt = None;
         self.search_task = None;
         match result {
-            Ok((ids, sound, vibe)) => {
+            Ok((ids, sound, vibe, credit_group)) => {
                 for album in self
                     .library
                     .iter_mut()
@@ -885,6 +893,9 @@ impl AuroraApp {
                     }
                     if let Some(vibe) = &vibe {
                         album.vibe = vibe.get(&album.id).copied();
+                    }
+                    if let Some(credit_group) = &credit_group {
+                        album.credit_group = credit_group.get(&album.id).cloned();
                     }
                 }
                 self.search_state = SearchState::Idle;
@@ -2125,7 +2136,10 @@ impl AuroraApp {
         if self.artists.is_empty() {
             return;
         }
-        let (artist, album) = self.selected_artist.zip(self.selected_album).unwrap_or((0, 0));
+        let (artist, album) = self
+            .selected_artist
+            .zip(self.selected_album)
+            .unwrap_or((0, 0));
         let (next_artist, next_album) = if delta > 0 {
             if album + 1 < self.artists[artist].albums.len() {
                 (artist, album + 1)

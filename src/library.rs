@@ -39,6 +39,10 @@ pub struct Album {
     /// How well the album fits the search's `vibe:`; filled in by a
     /// `sort:vibe` search.
     pub vibe: Option<i64>,
+    /// Top-billed TMDB credit or book-adaptation label; filled in by
+    /// `group:actor`, `group:director`, `group:writer`, `group:screenplay`,
+    /// `group:creator`, or `group:book`.
+    pub credit_group: Option<String>,
 }
 
 /// The charts Music Library matches the library against.
@@ -268,6 +272,16 @@ impl Catalog {
         crate::sound::album_tops(&self.connection)
     }
 
+    /// Top-billed TMDB credit or book-adaptation label per album, for
+    /// `group:actor`, `group:director`, `group:writer`, `group:screenplay`,
+    /// `group:creator`, and `group:book`.
+    pub fn score_credit_group_labels(
+        &self,
+        field: crate::search::GroupField,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        crate::search::score_credit_group_labels(&self.connection, field)
+    }
+
     /// Every album artist with their albums, sorted by name, then by year.
     pub fn artists(&self) -> Result<Vec<Artist>, String> {
         let country = if self.has_origins {
@@ -385,6 +399,7 @@ impl Catalog {
                 cover: non_empty(cover).map(|path| cover_path(&path)),
                 sound: None,
                 vibe: None,
+                credit_group: None,
                 charts,
             });
         }
@@ -603,6 +618,25 @@ pub fn register_functions(connection: &Connection) -> Result<(), String> {
                 })
             },
         )
+        .map_err(|error| format!("Could not prepare the catalog: {error}"))?;
+    connection
+        .create_scalar_function(
+            "search_fold_prefix",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                let text = |index| match context.get_raw(index) {
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
+                    _ => None,
+                };
+                Ok(match (text(0), text(1)) {
+                    (Some(value), Some(folded_words)) => {
+                        crate::search::fold_prefix(value, folded_words)
+                    }
+                    _ => false,
+                })
+            },
+        )
         .map_err(|error| format!("Could not prepare the catalog: {error}"))
 }
 
@@ -640,6 +674,7 @@ mod tests {
             charts: Vec::new(),
             sound: None,
             vibe: None,
+            credit_group: None,
         }
     }
 

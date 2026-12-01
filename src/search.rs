@@ -82,6 +82,29 @@ impl Extended {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum ScoreCreditRole {
+    Actor,
+    Director,
+    Writer,
+    Screenplay,
+    Creator,
+}
+
+impl ScoreCreditRole {
+    fn sql_filter(self, alias: &str) -> String {
+        match self {
+            Self::Actor => format!("{alias}.role_group = 'actor'"),
+            Self::Director => format!("{alias}.role_group = 'director'"),
+            Self::Writer => format!("{alias}.role_group = 'writer'"),
+            Self::Screenplay => {
+                format!("{alias}.role_group = 'writer' AND lower({alias}.job) = 'screenplay'")
+            }
+            Self::Creator => format!("{alias}.role_group = 'creator'"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     Any,
     Artist,
@@ -99,6 +122,8 @@ enum Field {
     Sonic,
     Sound,
     Vibe,
+    ScoreCredit(ScoreCreditRole),
+    Book,
     Extended(Extended),
 }
 
@@ -150,6 +175,12 @@ impl Field {
             "sonic" => Self::Sonic,
             "sound" => Self::Sound,
             "vibe" => Self::Vibe,
+            "actor" => Self::ScoreCredit(ScoreCreditRole::Actor),
+            "director" => Self::ScoreCredit(ScoreCreditRole::Director),
+            "writer" => Self::ScoreCredit(ScoreCreditRole::Writer),
+            "screenplay" => Self::ScoreCredit(ScoreCreditRole::Screenplay),
+            "creator" => Self::ScoreCredit(ScoreCreditRole::Creator),
+            "book" => Self::Book,
             _ => return None,
         })
     }
@@ -191,6 +222,14 @@ enum Match {
     Sound(u8),
     /// A normalized description; the best-fitting 2% of albums.
     Vibe(String),
+    /// TMDB score credit person match (actor, director, writer, screenplay, creator).
+    ScoreCredit {
+        role: ScoreCreditRole,
+        value: String,
+        exact: bool,
+    },
+    /// TMDB `based_on_book` match (`book:yes` / `book:no`).
+    BasedOnBook(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -672,6 +711,45 @@ pub fn parse(input: &str) -> Result<Search, String> {
                     }
                     Field::Sound => Match::Sound(crate::sound::parse_label(plain)?),
                     Field::Vibe => Match::Vibe(crate::vibe::normalize(plain)?),
+                    Field::ScoreCredit(role) => match exact {
+                        Some(value) => Match::ScoreCredit {
+                            role,
+                            value,
+                            exact: true,
+                        },
+                        None => {
+                            let words = value
+                                .split(|character: char| !character.is_alphanumeric())
+                                .filter(|word| !word.is_empty())
+                                .count();
+                            if words == 0 {
+                                return Err(
+                                    "Search needs a word or an exact quoted value.".to_owned()
+                                );
+                            }
+                            terms += words;
+                            if terms > MAX_TERMS {
+                                return Err(format!(
+                                    "Search can contain at most {MAX_TERMS} words."
+                                ));
+                            }
+                            Match::ScoreCredit {
+                                role,
+                                value: value.trim().to_owned(),
+                                exact: false,
+                            }
+                        }
+                    },
+                    Field::Book => match plain.to_ascii_lowercase().as_str() {
+                        "yes" => Match::BasedOnBook(true),
+                        "no" => Match::BasedOnBook(false),
+                        _ => {
+                            return Err(
+                                "Use book:yes or book:no to filter scores based on a book."
+                                    .to_owned(),
+                            );
+                        }
+                    },
                     _ => match exact {
                         Some(value) => Match::Exact(value),
                         None => Match::Prefix(prefix_query(value, field.column(), &mut terms)?),
@@ -775,6 +853,12 @@ pub enum GroupField {
     Love,
     AlbumRating,
     Sound,
+    Actor,
+    Director,
+    Writer,
+    Screenplay,
+    Creator,
+    Book,
 }
 
 impl GroupField {
@@ -787,7 +871,31 @@ impl GroupField {
     fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Genre | Self::AlbumArtist | Self::Publisher | Self::Country | Self::Sound
+            Self::Genre
+                | Self::AlbumArtist
+                | Self::Publisher
+                | Self::Country
+                | Self::Sound
+                | Self::Actor
+                | Self::Director
+                | Self::Writer
+                | Self::Screenplay
+                | Self::Creator
+                | Self::Book
+        )
+    }
+
+    /// Whether this group reads TMDB score credits or book-adaptation status
+    /// from the catalog on demand.
+    pub fn is_score_credit(self) -> bool {
+        matches!(
+            self,
+            Self::Actor
+                | Self::Director
+                | Self::Writer
+                | Self::Screenplay
+                | Self::Creator
+                | Self::Book
         )
     }
 }
@@ -808,7 +916,7 @@ pub struct View {
 }
 
 const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:rank, sort:frank, sort:..rank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
-const GROUP_HELP: &str = "Use group:genre, group:aartist, group:publisher, group:country, group:year, group:decade, group:love, group:ar or group:sound.";
+const GROUP_HELP: &str = "Use group:genre, group:aartist, group:publisher, group:country, group:year, group:decade, group:love, group:ar, group:sound, group:actor, group:director, group:writer, group:screenplay, group:creator or group:book.";
 
 fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
     Ok(match value {
@@ -840,6 +948,12 @@ fn group_field(name: &str) -> Option<GroupField> {
         "love" => GroupField::Love,
         "ar" => GroupField::AlbumRating,
         "sound" => GroupField::Sound,
+        "actor" => GroupField::Actor,
+        "director" => GroupField::Director,
+        "writer" => GroupField::Writer,
+        "screenplay" => GroupField::Screenplay,
+        "creator" => GroupField::Creator,
+        "book" => GroupField::Book,
         _ => return None,
     })
 }
@@ -1087,6 +1201,12 @@ fn group_key(
             .sound
             .and_then(crate::sound::label_name)
             .map(|name| (GroupKey::Text(name.to_lowercase()), name.to_owned())),
+        GroupField::Actor
+        | GroupField::Director
+        | GroupField::Writer
+        | GroupField::Screenplay
+        | GroupField::Creator
+        | GroupField::Book => text(album.credit_group.as_deref()),
     }
 }
 
@@ -1100,6 +1220,12 @@ fn missing_label(field: GroupField) -> &'static str {
         GroupField::Love => "No loved tracks",
         GroupField::AlbumRating => "Not rated",
         GroupField::Sound => "No sound descriptor",
+        GroupField::Actor => "No actor",
+        GroupField::Director => "No director",
+        GroupField::Writer => "No writer",
+        GroupField::Screenplay => "No screenplay",
+        GroupField::Creator => "No creator",
+        GroupField::Book => "No book info",
     }
 }
 
@@ -1228,6 +1354,37 @@ pub fn fold_eq(value: &str, folded: &str) -> bool {
     }
 }
 
+/// Whether every whitespace-separated folded word in `folded_words` is a prefix
+/// of at least one alphanumeric word in `value`, ignoring case and accents.
+pub fn fold_prefix(value: &str, folded_words: &str) -> bool {
+    if value.is_ascii() {
+        return folded_words.split_whitespace().all(|needle| {
+            value
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .any(|word| {
+                    word.len() >= needle.len()
+                        && word.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+                })
+        });
+    }
+    let folded_value = fold(value);
+    folded_words.split_whitespace().all(|needle| {
+        folded_value
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| word.starts_with(needle))
+    })
+}
+
+fn folded_words(value: &str) -> String {
+    fold(value)
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn escape_like(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1350,6 +1507,28 @@ fn album_predicate(
             "{} IS NOT NULL",
             crate::vibe::album_sql(text, &format!("{alias}.id"))
         )),
+        Match::ScoreCredit { .. } | Match::BasedOnBook(_) if !tables.score_credits => {
+            Some("0".to_owned())
+        }
+        Match::ScoreCredit { role, value, exact } => {
+            let role_filter = role.sql_filter("credit");
+            let name_match = if *exact {
+                params.push(Value::Text(fold(value)));
+                "search_fold_eq(TRIM(COALESCE(credit.person_name, '')), ?)"
+            } else {
+                params.push(Value::Text(folded_words(value)));
+                "search_fold_prefix(COALESCE(credit.person_name, ''), ?)"
+            };
+            Some(format!(
+                "{alias}.id IN (SELECT credit.album_id FROM tmdb_score_credits AS credit JOIN tmdb_score_matches AS score_match ON score_match.album_id = credit.album_id WHERE score_match.status = 'matched' AND {role_filter} AND {name_match})"
+            ))
+        }
+        Match::BasedOnBook(yes) => {
+            params.push(Value::Integer(i64::from(*yes)));
+            Some(format!(
+                "{alias}.id IN (SELECT score_match.album_id FROM tmdb_score_matches AS score_match WHERE score_match.status = 'matched' AND score_match.based_on_book = ?)"
+            ))
+        }
         // Stored as a fraction, 0–1.
         Match::Completeness { from, to } => Some(range_sql(
             &format!("{alias}.rating_completeness"),
@@ -1511,6 +1690,8 @@ struct Tables {
     sound: bool,
     /// `albums.rated_tracks`, which makes a Rank final.
     rated_tracks: bool,
+    /// Music Library's TMDB score matches and credits.
+    score_credits: bool,
 }
 
 /// `album_id`, `album_rank` and `final_rank` for every album with an Album
@@ -1642,10 +1823,12 @@ pub fn album_ids(connection: &Connection, search: &Search) -> Result<HashSet<Str
             |row| row.get(0),
         )
         .map_err(|error| format!("Could not search: {error}"))?;
+    let score_credits = has_score_credits_tables(connection)?;
     let tables = Tables {
         singles,
         sound: crate::sound::attached(connection)?,
         rated_tracks,
+        score_credits,
     };
     // Score each description once, before SQLite asks album by album.
     let vibes = search
@@ -1667,6 +1850,76 @@ pub fn album_ids(connection: &Connection, search: &Search) -> Result<HashSet<Str
         .map_err(|error| format!("Could not search: {error}"))?
         .collect::<Result<_, _>>()
         .map_err(|error| format!("Could not search: {error}"))
+}
+
+fn has_score_credits_tables(connection: &Connection) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tmdb_score_matches', 'tmdb_score_credits')) = 2",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not inspect score credits: {error}"))
+}
+
+/// Top-billed TMDB credit or book-adaptation label per album, for `group:actor`,
+/// `group:director`, `group:writer`, `group:screenplay`, `group:creator`, and
+/// `group:book`. Returns an empty map when the catalog has no TMDB tables.
+pub fn score_credit_group_labels(
+    connection: &Connection,
+    field: GroupField,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    if !field.is_score_credit() || !has_score_credits_tables(connection)? {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut labels = std::collections::HashMap::new();
+    if field == GroupField::Book {
+        let mut statement = connection
+            .prepare(
+                "SELECT album_id, CASE WHEN based_on_book = 1 THEN 'Based on a book' ELSE 'Not based on a book' END \
+                 FROM tmdb_score_matches WHERE status = 'matched'",
+            )
+            .map_err(|error| format!("Could not read score book info: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| format!("Could not read score book info: {error}"))?;
+        for row in rows {
+            let (album_id, label) =
+                row.map_err(|error| format!("Could not read score book info: {error}"))?;
+            labels.insert(album_id, label);
+        }
+        return Ok(labels);
+    }
+    let role_filter = match field {
+        GroupField::Actor => "c.role_group = 'actor'",
+        GroupField::Director => "c.role_group = 'director'",
+        GroupField::Writer => "c.role_group = 'writer'",
+        GroupField::Screenplay => "c.role_group = 'writer' AND lower(c.job) = 'screenplay'",
+        GroupField::Creator => "c.role_group = 'creator'",
+        _ => return Ok(labels),
+    };
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT c.album_id, TRIM(c.person_name) \
+             FROM tmdb_score_credits AS c \
+             JOIN tmdb_score_matches AS m ON m.album_id = c.album_id \
+             WHERE m.status = 'matched' AND {role_filter} AND NULLIF(TRIM(c.person_name), '') IS NOT NULL \
+             ORDER BY c.album_id, c.billing_order ASC, c.id ASC"
+        ))
+        .map_err(|error| format!("Could not read score credits: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Could not read score credits: {error}"))?;
+    for row in rows {
+        let (album_id, person) =
+            row.map_err(|error| format!("Could not read score credits: {error}"))?;
+        labels.entry(album_id).or_insert(person);
+    }
+    Ok(labels)
 }
 
 #[cfg(test)]
@@ -1827,6 +2080,7 @@ mod tests {
             cover: None,
             sound: None,
             vibe: None,
+            credit_group: None,
             charts: Vec::new(),
         };
         let artist = |name: &str, albums: Vec<Album>| Artist {
@@ -1956,6 +2210,7 @@ mod tests {
                     charts: Vec::new(),
                     sound: None,
                     vibe: None,
+                    credit_group: None,
                 })
             })
             .unwrap()
@@ -1998,6 +2253,7 @@ mod tests {
                 cover: None,
                 sound: None,
                 vibe: None,
+                credit_group: None,
                 charts: Vec::new(),
             };
         let artist = |name: &str, country: Option<&str>, albums: Vec<Album>| Artist {
@@ -2487,5 +2743,98 @@ mod tests {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    #[test]
+    fn score_credit_search_and_grouping() {
+        let connection = catalog();
+        // Without TMDB tables, credit queries match nothing and group labels are empty.
+        assert!(ids(&connection, "actor:sylvester stallone").is_empty());
+        assert!(ids(&connection, "book:yes").is_empty());
+        assert!(ids(&connection, "book:no").is_empty());
+        assert!(
+            score_credit_group_labels(&connection, GroupField::Director)
+                .unwrap()
+                .is_empty()
+        );
+
+        connection
+            .execute_batch(
+                "CREATE TABLE tmdb_score_matches (
+                     album_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL,
+                     based_on_book INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE tmdb_score_credits (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     album_id TEXT NOT NULL,
+                     person_name TEXT NOT NULL,
+                     role_group TEXT NOT NULL,
+                     job TEXT NOT NULL,
+                     billing_order INTEGER NOT NULL DEFAULT 999
+                 );
+                 INSERT INTO tmdb_score_matches VALUES
+                     ('zimmer', 'matched', 0),
+                     ('vangelis', 'matched', 1),
+                     ('williams', 'matched', 0);
+                 INSERT INTO tmdb_score_credits (album_id, person_name, role_group, job, billing_order) VALUES
+                     ('zimmer', 'Sylvester Stallone', 'actor', 'Actor', 0),
+                     ('zimmer', 'Stellan Skarsgård', 'actor', 'Actor', 1),
+                     ('vangelis', 'Ridley Scott', 'director', 'Director', 0),
+                     ('vangelis', 'Akiva Goldsman', 'writer', 'Screenplay', 1),
+                     ('williams', 'George Lucas', 'writer', 'Writer', 0),
+                     ('williams', 'Greg Berlanti', 'creator', 'Creator', 0);",
+            )
+            .unwrap();
+
+        assert_eq!(ids(&connection, "actor:sylvester stallone"), ["zimmer"]);
+        assert_eq!(ids(&connection, "actor:skarsgard"), ["zimmer"]);
+        assert_eq!(ids(&connection, "actor:\"Stellan Skarsgard\""), ["zimmer"]);
+        assert_eq!(ids(&connection, "director:scott"), ["vangelis"]);
+        assert_eq!(ids(&connection, "writer:\"george lucas\""), ["williams"]);
+        assert_eq!(ids(&connection, "writer:goldsman"), ["vangelis"]);
+        assert_eq!(ids(&connection, "screenplay:akiva goldsman"), ["vangelis"]);
+        assert!(ids(&connection, "screenplay:george lucas").is_empty());
+        assert_eq!(ids(&connection, "creator:greg berlanti"), ["williams"]);
+        assert_eq!(ids(&connection, "book:yes"), ["vangelis"]);
+        assert_eq!(ids(&connection, "book:no"), ["williams", "zimmer"]);
+        assert!(parse("book:maybe").is_err());
+
+        // Grouping parses and picks the top-billed person or book label.
+        assert_eq!(
+            split_view("group:actor").unwrap().1.group,
+            Some(WallGrouping {
+                field: GroupField::Actor,
+                descending: false,
+            })
+        );
+        assert_eq!(
+            split_view("group:director za").unwrap().1.group,
+            Some(WallGrouping {
+                field: GroupField::Director,
+                descending: true,
+            })
+        );
+        assert!(split_view("group:director..").is_err());
+
+        let actors = score_credit_group_labels(&connection, GroupField::Actor).unwrap();
+        assert_eq!(
+            actors.get("zimmer").map(String::as_str),
+            Some("Sylvester Stallone")
+        );
+        let directors = score_credit_group_labels(&connection, GroupField::Director).unwrap();
+        assert_eq!(
+            directors.get("vangelis").map(String::as_str),
+            Some("Ridley Scott")
+        );
+        let books = score_credit_group_labels(&connection, GroupField::Book).unwrap();
+        assert_eq!(
+            books.get("vangelis").map(String::as_str),
+            Some("Based on a book")
+        );
+        assert_eq!(
+            books.get("zimmer").map(String::as_str),
+            Some("Not based on a book")
+        );
     }
 }

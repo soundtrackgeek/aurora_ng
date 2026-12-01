@@ -16,6 +16,12 @@ single|Official singles|single:1
 sonic|Saved sonic analysis|sonic:yes|sat
 sound|Sound descriptor|sound:choir
 vibe|Describe a sound|vibe:"dark ambient drone"
+actor|Movie or TV actor|actor:"Sylvester Stallone"
+director|Movie or TV director|director:scott
+writer|Movie or TV writer|writer:"George Lucas"
+screenplay|Screenplay writer|screenplay:"Akiva Goldsman"
+creator|TV series creator|creator:"Greg Berlanti"
+book|Based on a book (yes/no)|book:yes
 sort|Result order|sort:az
 group|Group results|group:genre|san
 minutes|Duration in minutes|minutes:33..44

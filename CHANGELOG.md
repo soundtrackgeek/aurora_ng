@@ -2,6 +2,13 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.32.0] - 2026-12-01
+
+### Added
+
+- **Search by TMDB score credits**, as in Aurora 0.84.0: filter albums by `actor:`, `director:`, `writer:`, `screenplay:`, `creator:`, and `book:yes` / `book:no` using Music Library's imported TMDB movie and TV score credits (for example `actor:sylvester stallone`, `director:scott`, `writer:"george lucas"`, `screenplay:akiva goldsman`, `creator:greg berlanti`, `book:yes`). Unquoted names use accent- and case-insensitive word-prefix matching; quoted names match the full name.
+- **Group the cover wall by TMDB score credits**: `group:actor`, `group:director`, `group:writer`, `group:screenplay`, `group:creator`, and `group:book` group albums by their top-billed credit or book-adaptation status, with unmatched albums last.
+
 ## [0.31.1] - 2026-11-30
 
 ### Changed
