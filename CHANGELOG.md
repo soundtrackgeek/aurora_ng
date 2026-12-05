@@ -2,6 +2,12 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.32.1] - 2026-12-05
+
+### Fixed
+
+- The header's album count no longer overlaps the **Clear** button when a search with `sort:random` is active: the cover **Size** slider is slightly more compact, header spacing is tighter, and the search box and status count adapt cleanly to narrower windows.
+
 ## [0.32.0] - 2026-12-01
 
 ### Added

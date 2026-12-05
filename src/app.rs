@@ -2628,7 +2628,7 @@ impl AuroraApp {
             text_button("check-updates", "Check for updates", false)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)))
         };
-        let row = div().flex().items_center().gap_2().text_xs();
+        let row = div().flex_none().flex().items_center().gap_2().text_xs();
         match &self.update {
             UpdateState::Idle => row.child(check_button()),
             UpdateState::Checking => row.child(muted("Checking for updates…")),
@@ -2769,6 +2769,7 @@ impl AuroraApp {
             .border_color(rgb(color::BORDER))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_baseline()
                     .gap_2()
@@ -2783,20 +2784,28 @@ impl AuroraApp {
             .child(self.render_search(cx))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_4()
-                    .child(div().text_sm().text_color(rgb(color::MUTED)).child(status))
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(color::MUTED))
+                            .child(status),
+                    )
                     .when(self.cover_wall, |row| {
                         row.child(self.render_size_slider(cx))
                     })
                     .when(matches!(self.load_state, LoadState::Ready), |row| {
                         row.child(
-                            text_button("cover-wall", "Cover wall", self.cover_wall).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                            text_button("cover-wall", "Cover wall", self.cover_wall)
+                                .flex_none()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.toggle_cover_wall(cx)
-                                }),
-                            ),
+                                })),
                         )
                     })
                     .child(self.render_update(cx)),
@@ -2816,44 +2825,47 @@ impl AuroraApp {
         };
         div()
             .flex_1()
-            .min_w_0()
-            .mx_6()
+            .mx_4()
             .flex()
             .items_center()
             .gap_2()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(160.))
+                    .min_w(px(100.))
                     .max_w(px(560.))
                     .child(self.search_input.clone()),
             )
             .child(
-                text_button("search-syntax", "Syntax", self.search_help_open).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                text_button("search-syntax", "Syntax", self.search_help_open)
+                    .flex_none()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.search_help_open = !this.search_help_open;
                         if this.search_help_open {
                             window.focus(&this.search_input.focus_handle(cx));
                         }
                         cx.notify();
-                    }),
-                ),
+                    })),
             )
             .when(
                 self.sort == Some(search::Sort::Random)
                     && matches!(self.search_state, SearchState::Idle),
                 |row| {
                     row.child(
-                        text_button("shuffle", "Shuffle", false).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.reshuffle(cx)),
-                        ),
+                        text_button("shuffle", "Shuffle", false)
+                            .flex_none()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reshuffle(cx))),
                     )
                 },
             )
             .when(has_text, |row| {
-                row.child(text_button("clear-search", "Clear", false).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.clear_search(window, cx)),
-                ))
+                row.child(
+                    text_button("clear-search", "Clear", false)
+                        .flex_none()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.clear_search(window, cx)
+                        })),
+                )
             })
             .when_some(state, |row, (text, text_color)| {
                 row.child(
@@ -3474,7 +3486,7 @@ impl AuroraApp {
         let knob = px(12.);
         let slider = div()
             .id("cover-size")
-            .w(px(140.))
+            .w(px(90.))
             .h(px(20.))
             .flex()
             .items_center()
@@ -3526,6 +3538,7 @@ impl AuroraApp {
                     ),
             );
         div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_3()
@@ -3533,7 +3546,7 @@ impl AuroraApp {
             .text_color(rgb(color::MUTED))
             .child("Size")
             .child(slider)
-            .child(div().w(px(32.)).child(format!("{}", self.tile_size as u32)))
+            .child(div().w(px(28.)).child(format!("{}", self.tile_size as u32)))
     }
 
     fn render_now_playing(&self, cx: &mut Context<Self>) -> impl IntoElement {
