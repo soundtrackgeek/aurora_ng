@@ -820,6 +820,11 @@ pub enum Sort {
     YearAscending,
     /// Newest first.
     YearDescending,
+    /// Order added to the library: oldest first (`sort:added..`) or most
+    /// recently added first (`sort:..added`).
+    Added {
+        descending: bool,
+    },
     Album {
         descending: bool,
     },
@@ -915,7 +920,7 @@ pub struct View {
     pub group: Option<WallGrouping>,
 }
 
-const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:rank, sort:frank, sort:..rank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
+const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:added.., sort:..added, sort:rank, sort:frank, sort:..rank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
 const GROUP_HELP: &str = "Use group:genre, group:aartist, group:publisher, group:country, group:year, group:decade, group:love, group:ar, group:sound, group:actor, group:director, group:writer, group:screenplay, group:creator or group:book.";
 
 fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
@@ -924,6 +929,8 @@ fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
         "vibe" => Sort::Vibe,
         "year.." => Sort::YearAscending,
         "..year" => Sort::YearDescending,
+        "added.." => Sort::Added { descending: false },
+        "..added" => Sort::Added { descending: true },
         "rank" | "rank.." => Sort::Rank { descending: false },
         "..rank" => Sort::Rank { descending: true },
         "frank" | "frank.." => Sort::FinalRank { descending: false },
@@ -1082,6 +1089,14 @@ pub fn wall_order(artists: &[crate::library::Artist], sort: Sort, seed: u64) -> 
             // Albums without a year go last either way.
             order.sort_by(|&a, &b| match (albums[a].1.year, albums[b].1.year) {
                 (Some(a), Some(b)) if newest_first => b.cmp(&a),
+                (Some(a), Some(b)) => a.cmp(&b),
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            });
+        }
+        Sort::Added { descending } => {
+            // Albums without an added order go last either way.
+            order.sort_by(|&a, &b| match (albums[a].1.added, albums[b].1.added) {
+                (Some(a), Some(b)) if descending => b.cmp(&a),
                 (Some(a), Some(b)) => a.cmp(&b),
                 (a, b) => b.is_some().cmp(&a.is_some()),
             });
@@ -1975,6 +1990,17 @@ mod tests {
             ("genre:rock AND ".to_owned(), Some(Sort::YearDescending))
         );
         assert_eq!(
+            split("sort:added.."),
+            (String::new(), Some(Sort::Added { descending: false }))
+        );
+        assert_eq!(
+            split("genre:scores sort=..added"),
+            (
+                "genre:scores ".to_owned(),
+                Some(Sort::Added { descending: true })
+            )
+        );
+        assert_eq!(
             split("SORT:Albums ZA year:1999"),
             (
                 " year:1999".to_owned(),
@@ -1991,6 +2017,7 @@ mod tests {
         assert!(parse(&split("year:1981 AND sort:year..").0).is_ok());
 
         assert!(split_view("sort:").is_err());
+        assert!(split_view("sort:added").is_err());
         assert!(split_view("sort:sideways").is_err());
         assert!(split_view("sort:az sort:za").is_err());
     }
@@ -2081,6 +2108,7 @@ mod tests {
             sound: None,
             vibe: None,
             credit_group: None,
+            added: None,
             charts: Vec::new(),
         };
         let artist = |name: &str, albums: Vec<Album>| Artist {
@@ -2113,6 +2141,20 @@ mod tests {
         scored[1].albums[0].vibe = Some(900_000);
         scored[0].albums[0].vibe = Some(500_000);
         assert_eq!(wall_order(&scored, Sort::Vibe, 7), [2, 0, 1, 3]);
+
+        // sort:added.. / sort:..added: oldest / newest added first, missing last.
+        let mut added = artists.clone();
+        added[0].albums[0].added = Some(50);
+        added[0].albums[1].added = Some(1_800_000_000_000);
+        added[1].albums[0].added = Some(10);
+        assert_eq!(
+            wall_order(&added, Sort::Added { descending: false }, 7),
+            [2, 0, 1, 3]
+        );
+        assert_eq!(
+            wall_order(&added, Sort::Added { descending: true }, 7),
+            [1, 0, 2, 3]
+        );
 
         let mut shuffled = order(Sort::Random);
         assert_eq!(
@@ -2211,6 +2253,7 @@ mod tests {
                     sound: None,
                     vibe: None,
                     credit_group: None,
+                    added: None,
                 })
             })
             .unwrap()
@@ -2254,6 +2297,7 @@ mod tests {
                 sound: None,
                 vibe: None,
                 credit_group: None,
+                added: None,
                 charts: Vec::new(),
             };
         let artist = |name: &str, country: Option<&str>, albums: Vec<Album>| Artist {

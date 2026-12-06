@@ -43,6 +43,10 @@ pub struct Album {
     /// `group:actor`, `group:director`, `group:writer`, `group:screenplay`,
     /// `group:creator`, or `group:book`.
     pub credit_group: Option<String>,
+    /// Order added to the library: Aurora's `album_additions.added_at_ms`,
+    /// falling back to the album's highest track id. Filled in by
+    /// `sort:added..` and `sort:..added`.
+    pub added: Option<i64>,
 }
 
 /// The charts Music Library matches the library against.
@@ -168,6 +172,19 @@ pub fn catalog_path() -> Result<PathBuf, String> {
         .join("music-library.sqlite3"))
 }
 
+/// Aurora's state database (`%APPDATA%\com.soundtrackgeek.aurora\aurora-state.sqlite3`),
+/// unless `AURORA_NG_STATE` points somewhere else.
+pub fn aurora_state_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AURORA_NG_STATE") {
+        return Some(PathBuf::from(path));
+    }
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("com.soundtrackgeek.aurora")
+            .join("aurora-state.sqlite3"),
+    )
+}
+
 pub struct Catalog {
     connection: Connection,
     /// Music Library 0.210.0 and newer list official singles.
@@ -280,6 +297,13 @@ impl Catalog {
         field: crate::search::GroupField,
     ) -> Result<std::collections::HashMap<String, String>, String> {
         crate::search::score_credit_group_labels(&self.connection, field)
+    }
+
+    /// Order added to the library for each album, matching Aurora: recorded
+    /// `album_additions.added_at_ms` from Aurora's state database when present,
+    /// otherwise the album's highest track id in Music Library's catalog.
+    pub fn album_added_order(&self) -> Result<std::collections::HashMap<String, i64>, String> {
+        album_added_order_with_state(&self.connection, aurora_state_path().as_deref())
     }
 
     /// Every album artist with their albums, sorted by name, then by year.
@@ -400,6 +424,7 @@ impl Catalog {
                 sound: None,
                 vibe: None,
                 credit_group: None,
+                added: None,
                 charts,
             });
         }
@@ -652,6 +677,58 @@ fn cover_path(path: &str) -> PathBuf {
     PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
 }
 
+/// Computes each album's addition-order key: Aurora's `album_additions.added_at_ms`
+/// when available, falling back to `MAX(tracks.id)` in Music Library's catalog.
+fn album_added_order_with_state(
+    connection: &Connection,
+    state_path: Option<&Path>,
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    let mut added = std::collections::HashMap::new();
+    let mut statement = connection
+        .prepare("SELECT album_id, MAX(id) FROM tracks WHERE album_id IS NOT NULL GROUP BY album_id")
+        .map_err(|error| format!("Could not read album addition order: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(|error| format!("Could not read album addition order: {error}"))?;
+    for row in rows {
+        let (album_id, track_id) =
+            row.map_err(|error| format!("Could not read album addition order: {error}"))?;
+        if let Some(track_id) = track_id {
+            added.insert(album_id, track_id);
+        }
+    }
+    if let Some(state_path) = state_path.filter(|path| path.is_file()) {
+        read_aurora_album_additions(state_path, &mut added);
+    }
+    Ok(added)
+}
+
+fn read_aurora_album_additions(path: &Path, added: &mut std::collections::HashMap<String, i64>) {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(connection) = Connection::open_with_flags(path, flags) else {
+        return;
+    };
+    let _ = connection.busy_timeout(Duration::from_secs(2));
+    if connection.pragma_update(None, "query_only", true).is_err() {
+        return;
+    }
+    let Ok(mut statement) = connection
+        .prepare("SELECT album_id, added_at_ms FROM album_additions WHERE added_at_ms > 0")
+    else {
+        return;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) else {
+        return;
+    };
+    for (album_id, added_at_ms) in rows.flatten() {
+        added.insert(album_id, added_at_ms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +752,7 @@ mod tests {
             sound: None,
             vibe: None,
             credit_group: None,
+            added: None,
         }
     }
 
@@ -913,5 +991,55 @@ mod tests {
         let tracks = catalog(false).tracks("thriller").unwrap();
         assert_eq!(tracks.len(), 3);
         assert!(tracks.iter().all(|track| !track.single));
+    }
+
+    #[test]
+    fn album_added_order_uses_aurora_additions_and_falls_back_to_max_track_id() {
+        let catalog = catalog(true);
+        catalog
+            .connection
+            .execute(
+                "INSERT INTO tracks (id, album_id, title, display_artist, album_artist_display,
+                    disc_number, track_number, time_seconds, file_path, filename)
+                 VALUES (10, 'bad', 'Bad', NULL, 'Michael Jackson', 1, 1, 247, 'D:\\Music', '01.mp3')",
+                [],
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite3");
+        let fallback =
+            album_added_order_with_state(&catalog.connection, Some(&missing)).unwrap();
+        assert_eq!(fallback.get("thriller"), Some(&3));
+        assert_eq!(fallback.get("bad"), Some(&10));
+
+        // A state database without `album_additions` still falls back cleanly.
+        let empty_state = dir.path().join("empty-state.sqlite3");
+        Connection::open(&empty_state).unwrap();
+        let fallback =
+            album_added_order_with_state(&catalog.connection, Some(&empty_state)).unwrap();
+        assert_eq!(fallback.get("thriller"), Some(&3));
+        assert_eq!(fallback.get("bad"), Some(&10));
+
+        // Recorded additions from Aurora override track ids.
+        let state_path = dir.path().join("aurora-state.sqlite3");
+        let state = Connection::open(&state_path).unwrap();
+        state
+            .execute_batch(
+                "CREATE TABLE album_additions (
+                    album_id TEXT PRIMARY KEY,
+                    destination_path TEXT NOT NULL,
+                    import_run_id INTEGER NOT NULL,
+                    added_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO album_additions VALUES ('thriller', 'D:\\Music\\Thriller', 1, 1800000000000);",
+            )
+            .unwrap();
+        drop(state);
+
+        let with_additions =
+            album_added_order_with_state(&catalog.connection, Some(&state_path)).unwrap();
+        assert_eq!(with_additions.get("thriller"), Some(&1_800_000_000_000));
+        assert_eq!(with_additions.get("bad"), Some(&10));
     }
 }

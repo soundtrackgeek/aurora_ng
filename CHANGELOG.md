@@ -2,6 +2,12 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.33.0] - 2026-12-06
+
+### Added
+
+- **Sort the cover wall by recently added**: `sort:..added` puts the most recently added albums first and `sort:added..` puts the oldest added first, matching Aurora (using Aurora's recorded `album_additions` when present and falling back to Music Library track order).
+
 ## [0.32.1] - 2026-12-05
 
 ### Fixed
