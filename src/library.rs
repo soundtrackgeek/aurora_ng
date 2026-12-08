@@ -27,6 +27,9 @@ pub struct Album {
     /// The album's place by Album Score among its year's fully rated albums
     /// in the same genre pool; see [`assign_ranks`].
     pub rank: Option<u32>,
+    /// The album's place by Album Score among its artist's fully rated albums,
+    /// shown on the cover once at least one track is rated; see [`assign_ranks`].
+    pub artist_rank: Option<u32>,
     /// How many of the album's tracks are marked Love.
     pub loved_tracks: Option<i64>,
     /// The album's image in the covers folder, from Music Library's `album_covers`.
@@ -419,6 +422,7 @@ impl Catalog {
                 rating,
                 score,
                 rank: None,
+                artist_rank: None,
                 loved_tracks,
                 cover: non_empty(cover).map(|path| cover_path(&path)),
                 sound: None,
@@ -554,6 +558,67 @@ impl Album {
     pub fn is_fully_rated(&self) -> bool {
         matches!((self.total_tracks, self.rated_tracks), (Some(total), Some(rated)) if total > 0 && rated >= total)
     }
+
+    /// Whether at least one track has a rating.
+    pub fn has_rated_tracks(&self) -> bool {
+        matches!(self.rated_tracks, Some(rated) if rated > 0)
+    }
+}
+
+/// Projects an album's rating, Album Score, rated-track count, and loved-track
+/// count directly from its loaded tracks using Music Library's Album Score
+/// formula, so cover badges and scores update immediately while Music Library
+/// syncs in the background.
+pub fn project_album_metrics(album: &mut Album, tracks: &[Track]) -> bool {
+    let Some(total_tracks) = album.total_tracks.filter(|&total| total > 0) else {
+        return false;
+    };
+    if tracks.len() as i64 != total_tracks || tracks.iter().any(|track| track.album_id != album.id)
+    {
+        return false;
+    }
+
+    let mut rated_tracks = 0_i64;
+    let mut rating_total = 0.0_f64;
+    let mut loved_tracks = 0_i64;
+    let mut five_star_seconds = 0.0_f64;
+    let mut measured_seconds = 0.0_f64;
+    for track in tracks {
+        let seconds = track.duration_seconds.unwrap_or(0).max(0) as f64;
+        measured_seconds += seconds;
+        if let Some(rating) = track.rating.filter(|&rating| rating > 0) {
+            rated_tracks += 1;
+            rating_total += rating as f64;
+            if rating == 100 {
+                five_star_seconds += seconds;
+            }
+        }
+        if track.loved {
+            loved_tracks += 1;
+        }
+    }
+
+    let duration_seconds = album
+        .total_seconds
+        .filter(|&seconds| seconds > 0)
+        .map_or(measured_seconds, |seconds| seconds as f64);
+    let five_star_ratio = if duration_seconds > 0.0 {
+        five_star_seconds / duration_seconds
+    } else {
+        0.0
+    };
+    let loved_bonus =
+        (loved_tracks as f64 / total_tracks as f64) * (1.0 + loved_tracks as f64).ln() * 30.0;
+    let mean_rating = (rated_tracks > 0).then(|| rating_total / rated_tracks as f64);
+
+    album.rated_tracks = Some(rated_tracks);
+    album.loved_tracks = Some(loved_tracks);
+    album.rating = mean_rating.map(|value| value.round() as i64);
+    album.score = mean_rating.map(|value| {
+        ((value * 0.5 + five_star_ratio * 100.0 + (five_star_seconds / 60.0) * 0.3) / 10.0)
+            + loved_bonus
+    });
+    true
 }
 
 /// Which albums an album is ranked against: scores (the `genre:scores`
@@ -608,6 +673,28 @@ pub fn assign_ranks(artists: &mut [Artist]) {
                 .map(|scores| scores.partition_point(|&other| other > score + 1e-9) as u32 + 1),
             _ => None,
         };
+    }
+
+    // Artist Rank: each album's place by Album Score among its artist's fully
+    // rated albums, across all years and genres. Only shown once at least one
+    // track is rated; partly rated albums are placed among the artist's
+    // finished albums without pushing them down.
+    for artist in artists.iter_mut() {
+        let mut finished: Vec<f64> = artist
+            .albums
+            .iter()
+            .filter(|album| album.is_fully_rated())
+            .filter_map(|album| album.score)
+            .collect();
+        finished.sort_by(|a, b| b.total_cmp(a));
+        for album in &mut artist.albums {
+            album.artist_rank = match album.score {
+                Some(score) if album.has_rated_tracks() => {
+                    Some(finished.partition_point(|&other| other > score + 1e-9) as u32 + 1)
+                }
+                _ => None,
+            };
+        }
     }
 }
 
@@ -685,7 +772,9 @@ fn album_added_order_with_state(
 ) -> Result<std::collections::HashMap<String, i64>, String> {
     let mut added = std::collections::HashMap::new();
     let mut statement = connection
-        .prepare("SELECT album_id, MAX(id) FROM tracks WHERE album_id IS NOT NULL GROUP BY album_id")
+        .prepare(
+            "SELECT album_id, MAX(id) FROM tracks WHERE album_id IS NOT NULL GROUP BY album_id",
+        )
         .map_err(|error| format!("Could not read album addition order: {error}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -746,6 +835,7 @@ mod tests {
             rating,
             score,
             rank: None,
+            artist_rank: None,
             loved_tracks: None,
             cover: None,
             charts: Vec::new(),
@@ -806,6 +896,135 @@ mod tests {
         assert_eq!(rank_pool(Some(" drama ")), RankPool::Scores);
         assert_eq!(rank_pool(Some("Soundtrack")), RankPool::Soundtrack);
         assert_eq!(rank_pool(None), RankPool::General);
+    }
+
+    #[test]
+    fn assigns_artist_ranks_across_years_and_genres_without_pushing_finished_down() {
+        let mut artists = vec![
+            Artist {
+                name: "Hans Zimmer".to_owned(),
+                sort_key: "hans zimmer".to_owned(),
+                flag: None,
+                country: None,
+                albums: vec![
+                    // Final #1 (Drama, 2010)
+                    ranked(Some(2010), "Drama", Some(90.0), Some(100)),
+                    // Final #2 tied (Soundtrack, no year)
+                    ranked(None, "Soundtrack", Some(70.0), Some(80)),
+                    // Final #2 tied (Rock, 1995)
+                    ranked(Some(1995), "Rock", Some(70.0), Some(80)),
+                    // Final #4 (Action, 2008)
+                    ranked(Some(2008), "Action", Some(40.0), Some(60)),
+                    // Partially rated (3/10) outscoring #1: provisional #1, never pushes #1 down.
+                    Album {
+                        rated_tracks: Some(3),
+                        ..ranked(Some(2020), "Sci-Fi", Some(120.0), Some(100))
+                    },
+                    // Partially rated (1/10) between #1 and #2: provisional #2.
+                    Album {
+                        rated_tracks: Some(1),
+                        ..ranked(Some(2021), "Sci-Fi", Some(80.0), Some(80))
+                    },
+                    // Zero tracks rated: no artist rank even if a score were present.
+                    Album {
+                        rated_tracks: Some(0),
+                        ..ranked(Some(2022), "Drama", Some(50.0), None)
+                    },
+                    // No score at all: no artist rank.
+                    Album {
+                        rated_tracks: Some(0),
+                        ..ranked(Some(2023), "Drama", None, None)
+                    },
+                ],
+            },
+            Artist {
+                name: "New Artist".to_owned(),
+                sort_key: "new artist".to_owned(),
+                flag: None,
+                country: None,
+                albums: vec![
+                    // No finished albums yet, but 1 track rated: provisional #1.
+                    Album {
+                        rated_tracks: Some(1),
+                        ..ranked(Some(2024), "Pop", Some(25.0), Some(80))
+                    },
+                    Album {
+                        rated_tracks: Some(0),
+                        ..ranked(Some(2024), "Pop", None, None)
+                    },
+                ],
+            },
+        ];
+        assign_ranks(&mut artists);
+        let zimmer: Vec<_> = artists[0]
+            .albums
+            .iter()
+            .map(|album| album.artist_rank)
+            .collect();
+        assert_eq!(
+            zimmer,
+            [
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(4),
+                Some(1),
+                Some(2),
+                None,
+                None
+            ]
+        );
+        let new_artist: Vec<_> = artists[1]
+            .albums
+            .iter()
+            .map(|album| album.artist_rank)
+            .collect();
+        assert_eq!(new_artist, [Some(1), None]);
+    }
+
+    #[test]
+    fn projects_album_metrics_from_tracks_for_live_artist_rank() {
+        let mut album = Album {
+            id: "a1".to_owned(),
+            total_tracks: Some(2),
+            rated_tracks: Some(0),
+            total_seconds: Some(300),
+            rating: None,
+            score: None,
+            ..ranked(Some(2024), "Rock", None, None)
+        };
+        let track = |id: i64, rating: Option<i64>, loved: bool| Track {
+            id,
+            album_id: "a1".to_owned(),
+            title: format!("T{id}"),
+            artist: "A".to_owned(),
+            disc: Some(1),
+            number: Some(id),
+            duration_seconds: Some(150),
+            rating,
+            loved,
+            path: PathBuf::from(format!("t{id}.mp3")),
+            charts: Vec::new(),
+            single: false,
+            popular: None,
+        };
+        assert!(project_album_metrics(
+            &mut album,
+            &[track(1, Some(100), true), track(2, None, false)]
+        ));
+        assert_eq!(album.rated_tracks, Some(1));
+        assert_eq!(album.loved_tracks, Some(1));
+        assert_eq!(album.rating, Some(100));
+        assert!(!album.is_fully_rated());
+        assert!(album.score.is_some());
+
+        // Clearing the only rating removes the score again.
+        assert!(project_album_metrics(
+            &mut album,
+            &[track(1, None, false), track(2, None, false)]
+        ));
+        assert_eq!(album.rated_tracks, Some(0));
+        assert_eq!(album.score, None);
     }
 
     const SCHEMA: &str = "
@@ -1008,8 +1227,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sqlite3");
-        let fallback =
-            album_added_order_with_state(&catalog.connection, Some(&missing)).unwrap();
+        let fallback = album_added_order_with_state(&catalog.connection, Some(&missing)).unwrap();
         assert_eq!(fallback.get("thriller"), Some(&3));
         assert_eq!(fallback.get("bad"), Some(&10));
 

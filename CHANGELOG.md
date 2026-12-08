@@ -2,6 +2,13 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.34.0] - 2026-12-08
+
+### Added
+
+- **Circled Artist Rank on album covers**: the top-left corner of each cover now shows the album's place by Album Score among all albums from the same artist (across all years and genres), matching Aurora 0.85.0. It stays hidden until at least one track is rated, appears in white while the album is still being rated (placed among the artist's fully rated albums without pushing finished albums down) and in green once every track is rated, and updates in real time as you rate or love tracks.
+- **Search and sort by Artist Rank**: filter by `arank:` (provisional or final artist rank) and `afrank:` (final 100%-rated artist rank only), with full range support such as `arank:1`, `afrank:3..5`, or `afrank:..3`. Sort the cover wall with `sort:arank`, `sort:..arank`, `sort:afrank`, and `sort:..afrank` (for example `aartist:Hans Zimmer AND sort:afrank`).
+
 ## [0.33.0] - 2026-12-06
 
 ### Added

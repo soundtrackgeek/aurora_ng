@@ -23,7 +23,7 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, Pixels, RenderImage, Resource, ScrollStrategy, SharedString, Stateful,
     Subscription, Task, UniformListScrollHandle, Window, WindowBounds, actions, canvas, div, fill,
-    img, list, point, prelude::*, px, relative, rgb, size, svg, uniform_list,
+    img, list, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
 };
 use rusqlite::InterruptHandle;
 use std::{
@@ -2194,6 +2194,7 @@ impl AuroraApp {
                 shown.rating = stars.map(Stars::points);
             }
         }
+        self.project_album_from_loaded_tracks(&track.album_id);
         let job = RatingJob::Save {
             path: track.path.clone(),
             album_id: track.album_id.clone(),
@@ -2387,6 +2388,7 @@ impl AuroraApp {
                     });
                     rating::save_pending(&self.pending_ratings);
                     self.show_known_values();
+                    self.project_album_from_loaded_tracks(&album_id);
                 }
                 // Music Library reads it next, before anything else.
                 self.rating_jobs
@@ -2504,23 +2506,64 @@ impl AuroraApp {
                 album.total_tracks = fresh.total_tracks;
                 album.rated_tracks = fresh.rated_tracks;
             }
-            // A new score can move every album of the year up or down.
-            crate::library::assign_ranks(&mut self.library);
-            let ranks: std::collections::HashMap<&str, Option<u32>> = self
-                .library
-                .iter()
-                .flat_map(|artist| &artist.albums)
-                .map(|album| (album.id.as_str(), album.rank))
-                .collect();
-            for album in self
-                .artists
-                .iter_mut()
-                .flat_map(|artist| &mut artist.albums)
-            {
-                if let Some(&rank) = ranks.get(album.id.as_str()) {
-                    album.rank = rank;
-                }
+            // A new score can move every album of the year or artist up or down.
+            self.recompute_ranks();
+        }
+    }
+
+    /// Recomputes year and artist ranks across the full library and copies them
+    /// into the currently shown albums.
+    fn recompute_ranks(&mut self) {
+        crate::library::assign_ranks(&mut self.library);
+        let ranks: HashMap<&str, (Option<u32>, Option<u32>)> = self
+            .library
+            .iter()
+            .flat_map(|artist| &artist.albums)
+            .map(|album| (album.id.as_str(), (album.rank, album.artist_rank)))
+            .collect();
+        for album in self
+            .artists
+            .iter_mut()
+            .flat_map(|artist| &mut artist.albums)
+        {
+            if let Some(&(rank, artist_rank)) = ranks.get(album.id.as_str()) {
+                album.rank = rank;
+                album.artist_rank = artist_rank;
             }
+        }
+    }
+
+    /// Updates an album's score, completeness, and ranks immediately from the
+    /// loaded tracks before Music Library finishes syncing in the background.
+    fn project_album_from_loaded_tracks(&mut self, album_id: &str) {
+        let tracks: Vec<Track> = if !self.tracks.is_empty()
+            && self.tracks.iter().all(|track| track.album_id == album_id)
+        {
+            self.tracks.clone()
+        } else {
+            self.queue
+                .iter()
+                .filter(|track| track.album_id == album_id)
+                .cloned()
+                .collect()
+        };
+        if tracks.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for album in self
+            .library
+            .iter_mut()
+            .chain(self.artists.iter_mut())
+            .flat_map(|artist| artist.albums.iter_mut())
+            .filter(|album| album.id == album_id)
+        {
+            if crate::library::project_album_metrics(album, &tracks) {
+                updated = true;
+            }
+        }
+        if updated {
+            self.recompute_ranks();
         }
     }
 
@@ -2870,7 +2913,9 @@ impl AuroraApp {
                     row.child(
                         text_button("shuffle", "Shuffle", false)
                             .flex_none()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reshuffle(cx))),
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.reshuffle(cx)),
+                            ),
                     )
                 },
             )
@@ -3187,6 +3232,7 @@ impl AuroraApp {
         let show_info = show_text && self.info_under_cover();
 
         let artwork = div()
+            .relative()
             .size(tile)
             .flex_none()
             .rounded_md()
@@ -3220,7 +3266,11 @@ impl AuroraApp {
                     .child(album.title.clone()),
             ),
             Some(None) | None => artwork,
-        };
+        }
+        .when_some(
+            artist_rank_badge(album, tile < px(TILE_MIN_FOR_TEXT)),
+            |artwork, badge| artwork.child(badge),
+        );
 
         div()
             .id(("cover", ix))
@@ -3361,6 +3411,7 @@ impl AuroraApp {
             _ => None,
         };
         let artwork = div()
+            .relative()
             .size(px(112.))
             .flex_none()
             .rounded_md()
@@ -3372,6 +3423,9 @@ impl AuroraApp {
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
+            })
+            .when_some(artist_rank_badge(album, false), |artwork, badge| {
+                artwork.child(badge)
             });
         let header = div().flex().items_center().gap_5().child(artwork).child(
             div()
@@ -4232,6 +4286,39 @@ fn mix(from: u32, to: u32, amount: f32) -> u32 {
         let b = ((to >> shift) & 0xff) as f32;
         color | (((a + (b - a) * amount).round() as u32) << shift)
     })
+}
+
+/// Circled artist rank in the top-left corner of an album cover: white while
+/// the album is still being rated, green once every track is rated, hidden when
+/// no track is rated yet.
+fn artist_rank_badge(album: &Album, compact: bool) -> Option<Div> {
+    let rank = album.artist_rank?;
+    let complete = album.is_fully_rated();
+    let badge_size = if compact { px(18.) } else { px(24.) };
+    let inset = if compact { px(4.) } else { px(7.) };
+    let text_color = if complete { color::COMPLETE } else { 0xffffff };
+    let border_color = if complete { 0x78d5a1cc } else { 0xffffffaa };
+    Some(
+        div()
+            .absolute()
+            .top(inset)
+            .left(inset)
+            .min_w(badge_size)
+            .h(badge_size)
+            .px_1()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x080c14d4))
+            .border_1()
+            .border_color(rgba(border_color))
+            .text_color(rgb(text_color))
+            .font_weight(gpui::FontWeight::BOLD)
+            .when(compact, |badge| badge.text_size(px(10.)))
+            .when(!compact, |badge| badge.text_xs())
+            .child(rank.to_string()),
+    )
 }
 
 /// "🇬🇧 Chateaux · 1983": where the artist is from, their name and the year.

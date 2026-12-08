@@ -53,6 +53,11 @@ enum Extended {
     Rank,
     /// `frank:`: only a final Rank, once every track is rated.
     FinalRank,
+    /// `arank:`: the album's Rank among its artist's fully rated albums,
+    /// provisional or final (shown on the cover once at least one track is rated).
+    ArtistRank,
+    /// `afrank:`: only a final artist Rank, once every track is rated.
+    FinalArtistRank,
     Billboard,
     Uk,
     Vg,
@@ -150,6 +155,8 @@ impl Field {
             "ar" => Self::Extended(Extended::AlbumRating),
             "rank" => Self::Extended(Extended::Rank),
             "frank" => Self::Extended(Extended::FinalRank),
+            "arank" => Self::Extended(Extended::ArtistRank),
+            "afrank" => Self::Extended(Extended::FinalArtistRank),
             "bb" => Self::Extended(Extended::Billboard),
             "uk" => Self::Extended(Extended::Uk),
             "vg" => Self::Extended(Extended::Vg),
@@ -842,6 +849,17 @@ pub enum Sort {
     FinalRank {
         descending: bool,
     },
+    /// The album's Rank among its artist's albums, 1 first (`sort:arank`), or
+    /// last first (`sort:..arank`); equal ranks by Album Score, highest first.
+    /// Albums with no rated tracks go last either way.
+    ArtistRank {
+        descending: bool,
+    },
+    /// The same with final artist ranks only (`sort:afrank`): albums still
+    /// being rated go last with the unranked ones.
+    FinalArtistRank {
+        descending: bool,
+    },
     /// Best fit to the search's first `vibe:` description first.
     Vibe,
 }
@@ -920,7 +938,7 @@ pub struct View {
     pub group: Option<WallGrouping>,
 }
 
-const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:added.., sort:..added, sort:rank, sort:frank, sort:..rank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
+const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:added.., sort:..added, sort:rank, sort:frank, sort:..rank, sort:arank, sort:afrank, sort:..arank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
 const GROUP_HELP: &str = "Use group:genre, group:aartist, group:publisher, group:country, group:year, group:decade, group:love, group:ar, group:sound, group:actor, group:director, group:writer, group:screenplay, group:creator or group:book.";
 
 fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
@@ -935,6 +953,10 @@ fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
         "..rank" => Sort::Rank { descending: true },
         "frank" | "frank.." => Sort::FinalRank { descending: false },
         "..frank" => Sort::FinalRank { descending: true },
+        "arank" | "arank.." => Sort::ArtistRank { descending: false },
+        "..arank" => Sort::ArtistRank { descending: true },
+        "afrank" | "afrank.." => Sort::FinalArtistRank { descending: false },
+        "..afrank" => Sort::FinalArtistRank { descending: true },
         "az" => Sort::Album { descending: false },
         "za" => Sort::Album { descending: true },
         "album" | "albums" => Sort::Album { descending },
@@ -1116,11 +1138,20 @@ pub fn wall_order(artists: &[crate::library::Artist], sort: Sort, seed: u64) -> 
         Sort::AlbumArtist { descending: true } => {
             order.sort_by(|&a, &b| albums[b].0.cmp(albums[a].0));
         }
-        Sort::Rank { descending } | Sort::FinalRank { descending } => {
-            let final_only = matches!(sort, Sort::FinalRank { .. });
+        Sort::Rank { descending }
+        | Sort::FinalRank { descending }
+        | Sort::ArtistRank { descending }
+        | Sort::FinalArtistRank { descending } => {
+            let final_only = matches!(sort, Sort::FinalRank { .. } | Sort::FinalArtistRank { .. });
+            let artist_rank =
+                matches!(sort, Sort::ArtistRank { .. } | Sort::FinalArtistRank { .. });
             let rank = |album: &crate::library::Album| {
-                album
-                    .rank
+                let value = if artist_rank {
+                    album.artist_rank
+                } else {
+                    album.rank
+                };
+                value
                     .filter(|_| !final_only || album.is_fully_rated())
                     .map(|rank| (rank, album.score.unwrap_or_default()))
             };
@@ -1651,21 +1682,22 @@ fn extended_predicate(
             exists
         });
     }
-    if matches!(field, Rank | FinalRank) {
+    if matches!(field, Rank | FinalRank | ArtistRank | FinalArtistRank) {
         // Older catalogs have no `rated_tracks`: nothing is ranked against, so
         // no album has a Rank.
         if !tables.rated_tracks {
             return Some("0".to_owned());
         }
-        let rank = if *field == Rank {
-            "ranked.album_rank"
-        } else {
-            "ranked.final_rank"
+        let (rank, query) = match field {
+            Rank => ("ranked.album_rank", ranks_sql()),
+            FinalRank => ("ranked.final_rank", ranks_sql()),
+            ArtistRank => ("ranked.artist_rank", artist_ranks_sql()),
+            FinalArtistRank => ("ranked.final_artist_rank", artist_ranks_sql()),
+            _ => unreachable!(),
         };
         let condition = range_sql(rank, *from, *to, real, params);
         return Some(format!(
-            "{alias}.id IN (SELECT ranked.album_id FROM ({}) AS ranked WHERE {condition})",
-            ranks_sql()
+            "{alias}.id IN (SELECT ranked.album_id FROM ({query}) AS ranked WHERE {condition})"
         ));
     }
     // Songs-only charts have no album ranks.
@@ -1736,6 +1768,25 @@ fn ranks_sql() -> String {
              FROM albums AS ranked_album \
              WHERE ranked_album.year IS NOT NULL AND ranked_album.album_score IS NOT NULL))"
     )
+}
+
+/// `album_id`, `artist_rank` and `final_artist_rank` for every album with an
+/// Album Score and at least one rated track, matching `library::assign_ranks`:
+/// `artist_rank` is one more than the artist's fully rated albums with a higher
+/// Album Score (across all years and genres), and `final_artist_rank` is the
+/// same once every track is rated. Equal scores share a rank (1, 2, 2, 4).
+fn artist_ranks_sql() -> String {
+    "SELECT album_id, artist_rank, CASE WHEN complete THEN artist_rank END AS final_artist_rank \
+     FROM (SELECT album_id, complete, \
+         1 + COALESCE(SUM(complete) OVER (PARTITION BY artist_key ORDER BY album_score DESC \
+           RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), 0) AS artist_rank \
+       FROM (SELECT ranked_album.id AS album_id, \
+           COALESCE(NULLIF(unicode_lower(TRIM(ranked_album.album_artist_display)), ''), 'unknown artist') AS artist_key, \
+           ranked_album.album_score AS album_score, \
+           COALESCE(ranked_album.total_tracks > 0 AND ranked_album.rated_tracks >= ranked_album.total_tracks, 0) AS complete \
+         FROM albums AS ranked_album \
+         WHERE ranked_album.album_score IS NOT NULL AND COALESCE(ranked_album.rated_tracks, 0) > 0))"
+        .to_owned()
 }
 
 /// Appends ` AND (…)` for every group, testing albums aliased `a`.
@@ -2103,6 +2154,7 @@ mod tests {
             rating: None,
             score: None,
             rank: None,
+            artist_rank: None,
             loved_tracks: None,
             cover: None,
             sound: None,
@@ -2247,6 +2299,7 @@ mod tests {
                     rating: None,
                     score: row.get(3)?,
                     rank: None,
+                    artist_rank: None,
                     loved_tracks: None,
                     cover: None,
                     charts: Vec::new(),
@@ -2277,6 +2330,176 @@ mod tests {
     }
 
     #[test]
+    fn finds_and_sorts_by_artist_rank() {
+        let connection = catalog();
+        // Without `rated_tracks` no album has an artist rank.
+        assert!(ids(&connection, "arank:1..").is_empty());
+        assert!(ids(&connection, "afrank:1..").is_empty());
+        connection
+            .execute_batch(
+                "ALTER TABLE albums ADD COLUMN album_score REAL;
+                 ALTER TABLE albums ADD COLUMN total_tracks INTEGER;
+                 ALTER TABLE albums ADD COLUMN rated_tracks INTEGER;
+                 UPDATE albums SET total_tracks = 10, rated_tracks = 0, album_score = NULL;
+                 INSERT INTO albums (id, album, album_artist_display, canonical_genre, year,
+                     total_tracks, rated_tracks, album_score)
+                 VALUES ('hz1', 'Inception', 'Hans Zimmer', 'Sci-Fi', 2010, 10, 10, 95),
+                        ('hz2', 'Interstellar', 'Hans Zimmer', 'Sci-Fi', 2014, 10, 10, 80),
+                        ('hz3', 'Dune', 'Hans Zimmer', 'Drama', 2021, 10, 10, 70),
+                        ('hz4', 'Gladiator', 'Hans Zimmer', 'Soundtrack', 2000, 10, 10, 60),
+                        ('hz5', 'The Rock', 'Hans Zimmer', 'Action', 1996, 10, 10, 50),
+                        ('hz_wip', 'Dune Part Two', 'Hans Zimmer', 'Sci-Fi', 2024, 10, 3, 120),
+                        ('hz_zero', 'Unrated', 'Hans Zimmer', 'Drama', 2025, 10, 0, 99),
+                        ('kw1', 'Select', 'Kim Wilde', 'Synthpop', 1982, 10, 10, 40),
+                        ('kw_wip', 'Close', 'Kim Wilde', 'Synthpop', 1988, 10, 2, 65);
+                 INSERT INTO tracks (id, album_id, title, album_artist_display)
+                 VALUES (100, 'hz1', 'Time', 'Hans Zimmer'),
+                        (101, 'hz2', 'Cornfield Chase', 'Hans Zimmer'),
+                        (102, 'hz3', 'Paul''s Dream', 'Hans Zimmer'),
+                        (103, 'hz4', 'Now We Are Free', 'Hans Zimmer'),
+                        (104, 'hz5', 'Hummell Gets the Rockets', 'Hans Zimmer'),
+                        (105, 'hz_wip', 'Beginnings', 'Hans Zimmer'),
+                        (106, 'hz_zero', 'Track', 'Hans Zimmer'),
+                        (107, 'kw1', 'View from a Bridge', 'Kim Wilde'),
+                        (108, 'kw_wip', 'You Came', 'Kim Wilde');",
+            )
+            .unwrap();
+        // Final artist ranks: one #1 per artist, provisional albums excluded.
+        assert_eq!(ids(&connection, "afrank:1"), ["hz1", "kw1"]);
+        assert_eq!(ids(&connection, "afrank:3..5"), ["hz3", "hz4", "hz5"]);
+        assert_eq!(ids(&connection, "afrank:..3"), ["hz1", "hz2", "hz3", "kw1"]);
+        // arank: includes provisional ranks too; zero rated tracks never match.
+        assert_eq!(
+            ids(&connection, "arank:1"),
+            ["hz1", "hz_wip", "kw1", "kw_wip"]
+        );
+        assert!(!ids(&connection, "arank:1..").contains(&"hz_zero".to_owned()));
+        // Provisional #1 only via AND NOT afrank:1..
+        assert_eq!(
+            ids(&connection, "arank:1 AND NOT afrank:1.."),
+            ["hz_wip", "kw_wip"]
+        );
+
+        // Parsing `aartist:Hans Zimmer AND sort:afrank` and reverse forms.
+        let (filter, view) = split_view("aartist:Hans Zimmer AND sort:afrank").unwrap();
+        assert_eq!(view.sort, Some(Sort::FinalArtistRank { descending: false }));
+        assert!(parse(&filter).is_ok());
+        assert_eq!(
+            split_view("sort:..afrank").unwrap().1.sort,
+            Some(Sort::FinalArtistRank { descending: true })
+        );
+        assert_eq!(
+            split_view("sort:arank").unwrap().1.sort,
+            Some(Sort::ArtistRank { descending: false })
+        );
+        assert_eq!(
+            split_view("sort:..arank").unwrap().1.sort,
+            Some(Sort::ArtistRank { descending: true })
+        );
+
+        // SQL `arank:` agrees with `library::assign_ranks` for every album.
+        let mut by_artist: std::collections::BTreeMap<String, Vec<crate::library::Album>> =
+            std::collections::BTreeMap::new();
+        let mut statement = connection
+            .prepare(
+                "SELECT id, album_artist_display, year, canonical_genre, album_score,
+                        total_tracks, rated_tracks
+                 FROM albums",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                let artist: Option<String> = row.get(1)?;
+                let key = artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Unknown Artist")
+                    .to_lowercase();
+                Ok((
+                    key,
+                    crate::library::Album {
+                        id: row.get(0)?,
+                        title: String::new(),
+                        year: row.get(2)?,
+                        publisher: None,
+                        genre: row.get(3)?,
+                        total_tracks: row.get(5)?,
+                        rated_tracks: row.get(6)?,
+                        total_seconds: None,
+                        rating: None,
+                        score: row.get(4)?,
+                        rank: None,
+                        artist_rank: None,
+                        loved_tracks: None,
+                        cover: None,
+                        charts: Vec::new(),
+                        sound: None,
+                        vibe: None,
+                        credit_group: None,
+                        added: None,
+                    },
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (key, album) = row.unwrap();
+            by_artist.entry(key).or_default().push(album);
+        }
+        let mut artists: Vec<crate::library::Artist> = by_artist
+            .into_iter()
+            .map(|(sort_key, albums)| crate::library::Artist {
+                name: sort_key.clone(),
+                sort_key,
+                flag: None,
+                country: None,
+                albums,
+            })
+            .collect();
+        crate::library::assign_ranks(&mut artists);
+        for album in artists.iter().flat_map(|artist| &artist.albums) {
+            let found = |query: &str| ids(&connection, query).contains(&album.id);
+            match album.artist_rank {
+                Some(rank) => assert!(found(&format!("arank:{rank}")), "{}", album.id),
+                None => assert!(!found("arank:1.."), "{}", album.id),
+            }
+        }
+
+        // Wall sort by artist rank puts #1s first, higher score first among ties,
+        // and unranked / provisional (for afrank) last.
+        let hz = artists
+            .into_iter()
+            .filter(|artist| artist.sort_key == "hans zimmer")
+            .map(|mut artist| {
+                artist.albums.retain(|album| album.id.starts_with("hz"));
+                artist
+            })
+            .collect::<Vec<_>>();
+        let order_ids = |sort| {
+            wall_order(&hz, sort, 1)
+                .into_iter()
+                .map(|ix| hz[0].albums[ix].id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order_ids(Sort::FinalArtistRank { descending: false }),
+            ["hz1", "hz2", "hz3", "hz4", "hz5", "hz_wip", "hz_zero"]
+        );
+        assert_eq!(
+            order_ids(Sort::FinalArtistRank { descending: true }),
+            ["hz5", "hz4", "hz3", "hz2", "hz1", "hz_wip", "hz_zero"]
+        );
+        assert_eq!(
+            order_ids(Sort::ArtistRank { descending: false }),
+            ["hz_wip", "hz1", "hz2", "hz3", "hz4", "hz5", "hz_zero"]
+        );
+        assert_eq!(
+            order_ids(Sort::ArtistRank { descending: true }),
+            ["hz5", "hz4", "hz3", "hz2", "hz1", "hz_wip", "hz_zero"]
+        );
+    }
+
+    #[test]
     fn groups_the_wall() {
         use crate::library::{Album, Artist};
         let album =
@@ -2292,6 +2515,7 @@ mod tests {
                 rating,
                 score: None,
                 rank: None,
+                artist_rank: None,
                 loved_tracks: loved,
                 cover: None,
                 sound: None,
