@@ -2,6 +2,16 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.35.0] - 2026-12-10
+
+### Added
+
+- **Sort the cover wall by Album Score**: `sort:score` / `sort:..score` (highest first) and `sort:score..` (lowest first), plus `sort:fscore` / `sort:..fscore` / `sort:fscore..` for 100%-rated albums only (placing albums still being rated and unrated albums last), matching Aurora 0.86.0. Lets you rank an artist's solo releases and collaborations head-to-head (for example `aartist:Hans Zimmer AND sort:fscore`).
+
+### Changed
+
+- **Aligned artist grouping with Aurora's `artist_identity_key`**: `arank:`, `afrank:`, cover Artist Rank badges, artist wall grouping, and MusicBrainz artist lookups (`country:`, `born:`, `dead:`, `founded:`, `dissolved:`, and origin flags) now group by Music Library's `albums.artist_identity_key` when published and normalize Unicode dashes on fallback, keeping disambiguated same-name artists separate.
+
 ## [0.34.0] - 2026-12-08
 
 ### Added

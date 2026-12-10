@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, InterruptHandle, OpenFlags, functions::FunctionFlags};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -201,6 +201,8 @@ pub struct Catalog {
     has_rated_tracks: bool,
     /// Music Library maps each album to its image in the covers folder.
     has_covers: bool,
+    /// Music Library distinguishes same-name artists via `albums.artist_identity_key`.
+    has_artist_identities: bool,
 }
 
 impl Catalog {
@@ -253,6 +255,7 @@ impl Catalog {
         let has_loved_tracks = has_column("albums", "loved_tracks")?;
         let has_rated_tracks = has_column("albums", "rated_tracks")?;
         let has_covers = has_table("album_covers")?;
+        let has_artist_identities = has_column("albums", "artist_identity_key")?;
         Ok(Self {
             connection,
             has_singles,
@@ -261,6 +264,7 @@ impl Catalog {
             has_loved_tracks,
             has_rated_tracks,
             has_covers,
+            has_artist_identities,
         })
     }
 
@@ -311,8 +315,11 @@ impl Catalog {
 
     /// Every album artist with their albums, sorted by name, then by year.
     pub fn artists(&self) -> Result<Vec<Artist>, String> {
+        let artist_key = crate::search::artist_identity_key_sql(
+            "a.album_artist_display",
+            self.has_artist_identities,
+        );
         let country = if self.has_origins {
-            let key = crate::search::artist_key_sql("a.album_artist_display");
             let name = if self.has_origin_names {
                 "COALESCE(NULLIF(TRIM(o.country_name), ''), o.country_code)"
             } else {
@@ -320,9 +327,9 @@ impl Catalog {
             };
             format!(
                 "(SELECT o.country_code FROM musicbrainz_artist_origin_countries o
-                  WHERE o.local_artist_key = {key}),
+                  WHERE o.local_artist_key = {artist_key}),
                  (SELECT {name} FROM musicbrainz_artist_origin_countries o
-                  WHERE o.local_artist_key = {key})"
+                  WHERE o.local_artist_key = {artist_key})"
             )
         } else {
             "NULL, NULL".to_owned()
@@ -348,7 +355,7 @@ impl Catalog {
                         {cover}, a.publisher, a.total_tracks, a.total_seconds,
                         a.effective_album_rating, a.album_score, a.canonical_genre,
                         a.billboard_rank, a.official_uk_rank, a.vg_lista_rank, {country},
-                        {loved}, {rated}
+                        {loved}, {rated}, {artist_key}
                  FROM albums a"
             ))
             .map_err(|error| format!("Could not read albums: {error}"))?;
@@ -371,11 +378,12 @@ impl Catalog {
                     row.get::<_, Option<String>>(15)?,
                     row.get::<_, Option<i64>>(16)?,
                     row.get::<_, Option<i64>>(17)?,
+                    row.get::<_, String>(18)?,
                 ))
             })
             .map_err(|error| format!("Could not read albums: {error}"))?;
 
-        let mut artists: BTreeMap<String, Artist> = BTreeMap::new();
+        let mut artists: HashMap<String, Artist> = HashMap::new();
         for row in rows {
             let (
                 id,
@@ -394,10 +402,11 @@ impl Catalog {
                 country_name,
                 loved_tracks,
                 rated_tracks,
+                artist_key,
             ) = row.map_err(|error| format!("Could not read an album: {error}"))?;
             let name = non_empty(artist).unwrap_or_else(|| "Unknown Artist".to_owned());
             let sort_key = name.to_lowercase();
-            let artist = artists.entry(sort_key.clone()).or_insert_with(|| Artist {
+            let artist = artists.entry(artist_key).or_insert_with(|| Artist {
                 name,
                 sort_key,
                 flag: None,
@@ -433,7 +442,13 @@ impl Catalog {
             });
         }
 
-        let mut artists: Vec<Artist> = artists.into_values().collect();
+        let mut keyed_artists: Vec<(String, Artist)> = artists.into_iter().collect();
+        keyed_artists
+            .sort_by(|(key_a, a), (key_b, b)| (&a.sort_key, key_a).cmp(&(&b.sort_key, key_b)));
+        let mut artists: Vec<Artist> = keyed_artists
+            .into_iter()
+            .map(|(_, artist)| artist)
+            .collect();
         assign_ranks(&mut artists);
         for artist in &mut artists {
             artist.albums.sort_by(|a, b| {
@@ -1259,5 +1274,85 @@ mod tests {
             album_added_order_with_state(&catalog.connection, Some(&state_path)).unwrap();
         assert_eq!(with_additions.get("thriller"), Some(&1_800_000_000_000));
         assert_eq!(with_additions.get("bad"), Some(&10));
+    }
+
+    #[test]
+    fn split_artist_identities_get_separate_artist_ranks_and_countries() {
+        let connection = Connection::open_in_memory().unwrap();
+        register_functions(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE albums (
+                    id TEXT PRIMARY KEY,
+                    album TEXT,
+                    album_artist_display TEXT,
+                    artist_identity_key TEXT,
+                    year INTEGER,
+                    publisher TEXT,
+                    total_tracks INTEGER,
+                    rated_tracks INTEGER,
+                    total_seconds INTEGER,
+                    effective_album_rating INTEGER,
+                    album_score REAL,
+                    canonical_genre TEXT,
+                    billboard_rank INTEGER,
+                    official_uk_rank INTEGER,
+                    vg_lista_rank INTEGER
+                );
+                CREATE TABLE musicbrainz_artist_origin_countries (
+                    local_artist_key TEXT PRIMARY KEY,
+                    country_code TEXT,
+                    country_name TEXT
+                );
+                INSERT INTO musicbrainz_artist_origin_countries VALUES
+                    ('zoo', 'NO', 'Norway'),
+                    ('artist:france', 'FR', 'France');
+                INSERT INTO albums (
+                    id, album, album_artist_display, artist_identity_key, year,
+                    total_tracks, rated_tracks, album_score, canonical_genre
+                ) VALUES
+                    ('no1', 'Norsk 1', 'Zoo', 'zoo', 1980, 10, 10, 90.0, 'Pop'),
+                    ('no2', 'Norsk 2', 'Zoo', 'zoo', 1981, 10, 10, 70.0, 'Pop'),
+                    ('fr1', 'France 1', 'Zoo', 'artist:france', 1970, 10, 10, 60.0, 'Rock'),
+                    ('dash1', 'Dash 1', 'A-B', NULL, 1990, 10, 10, 80.0, 'Pop'),
+                    ('dash2', 'Dash 2', 'A\u{2013}B', NULL, 1991, 10, 10, 60.0, 'Pop');",
+            )
+            .unwrap();
+
+        let catalog = Catalog::with_connection(connection).unwrap();
+        let artists = catalog.artists().unwrap();
+        let zoos: Vec<&Artist> = artists
+            .iter()
+            .filter(|artist| artist.name == "Zoo")
+            .collect();
+        assert_eq!(zoos.len(), 2);
+
+        let by_id: HashMap<&str, Option<u32>> = artists
+            .iter()
+            .flat_map(|artist| &artist.albums)
+            .map(|album| (album.id.as_str(), album.artist_rank))
+            .collect();
+        assert_eq!(by_id["no1"], Some(1));
+        assert_eq!(by_id["no2"], Some(2));
+        assert_eq!(by_id["fr1"], Some(1));
+        // Unicode en-dash and ASCII hyphen merge into the same artist key.
+        assert_eq!(by_id["dash1"], Some(1));
+        assert_eq!(by_id["dash2"], Some(2));
+
+        let countries: Vec<Option<&str>> = zoos
+            .iter()
+            .map(|artist| artist.country.as_deref())
+            .collect();
+        assert_eq!(countries, [Some("France"), Some("Norway")]);
+
+        // Search `afrank:1` agrees with the cover badges for both split Zoos.
+        let top_ids = catalog
+            .search_album_ids(&crate::search::parse("afrank:1").unwrap())
+            .unwrap();
+        assert!(top_ids.contains("no1"));
+        assert!(top_ids.contains("fr1"));
+        assert!(top_ids.contains("dash1"));
+        assert!(!top_ids.contains("no2"));
+        assert!(!top_ids.contains("dash2"));
     }
 }

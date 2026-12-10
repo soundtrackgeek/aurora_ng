@@ -838,6 +838,16 @@ pub enum Sort {
     AlbumArtist {
         descending: bool,
     },
+    /// Album Score, highest first (`sort:score` / `sort:..score`) or lowest
+    /// first (`sort:score..`). Albums without a score go last either way.
+    Score {
+        descending: bool,
+    },
+    /// Final Album Score only (`sort:fscore` / `sort:..fscore` /
+    /// `sort:fscore..`): albums still being rated and unrated albums go last.
+    FinalScore {
+        descending: bool,
+    },
     /// The Rank on the album card, 1 first (`sort:rank`), or last first
     /// (`sort:..rank`); equal ranks by Album Score, highest first. Albums
     /// without a Rank go last either way.
@@ -938,7 +948,7 @@ pub struct View {
     pub group: Option<WallGrouping>,
 }
 
-const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:added.., sort:..added, sort:rank, sort:frank, sort:..rank, sort:arank, sort:afrank, sort:..arank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
+const SORT_HELP: &str = "Use sort:random, sort:year.., sort:..year, sort:added.., sort:..added, sort:score, sort:score.., sort:fscore, sort:fscore.., sort:rank, sort:frank, sort:..rank, sort:arank, sort:afrank, sort:..arank, sort:az, sort:za, sort:album az, sort:aartist za or sort:vibe.";
 const GROUP_HELP: &str = "Use group:genre, group:aartist, group:publisher, group:country, group:year, group:decade, group:love, group:ar, group:sound, group:actor, group:director, group:writer, group:screenplay, group:creator or group:book.";
 
 fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
@@ -949,6 +959,10 @@ fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
         "..year" => Sort::YearDescending,
         "added.." => Sort::Added { descending: false },
         "..added" => Sort::Added { descending: true },
+        "score" | "..score" => Sort::Score { descending: true },
+        "score.." => Sort::Score { descending: false },
+        "fscore" | "..fscore" => Sort::FinalScore { descending: true },
+        "fscore.." => Sort::FinalScore { descending: false },
         "rank" | "rank.." => Sort::Rank { descending: false },
         "..rank" => Sort::Rank { descending: true },
         "frank" | "frank.." => Sort::FinalRank { descending: false },
@@ -1137,6 +1151,21 @@ pub fn wall_order(artists: &[crate::library::Artist], sort: Sort, seed: u64) -> 
         Sort::AlbumArtist { descending: false } => {}
         Sort::AlbumArtist { descending: true } => {
             order.sort_by(|&a, &b| albums[b].0.cmp(albums[a].0));
+        }
+        Sort::Score { descending } | Sort::FinalScore { descending } => {
+            let final_only = matches!(sort, Sort::FinalScore { .. });
+            let score = |album: &crate::library::Album| {
+                album
+                    .score
+                    .filter(|_| !final_only || album.is_fully_rated())
+            };
+            order.sort_by(|&a, &b| match (score(albums[a].1), score(albums[b].1)) {
+                (Some(score_a), Some(score_b)) => {
+                    let order = score_a.total_cmp(&score_b);
+                    if descending { order.reverse() } else { order }
+                }
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            });
         }
         Sort::Rank { descending }
         | Sort::FinalRank { descending }
@@ -1359,6 +1388,22 @@ pub fn artist_key_sql(field: &str) -> String {
     format!("COALESCE(NULLIF(TRIM(unicode_lower({normalized})), ''), 'unknown')")
 }
 
+/// Music Library's published artist identity key when present on `albums`,
+/// falling back to `artist_key_sql` so split same-name artists stay distinct
+/// while older catalogs behave identically. Matches Aurora's
+/// `artist_identity::key_sql`.
+pub fn artist_identity_key_sql(field: &str, has_artist_identities: bool) -> String {
+    if has_artist_identities {
+        format!(
+            "COALESCE(NULLIF({}, ''), {})",
+            field.replace("album_artist_display", "artist_identity_key"),
+            artist_key_sql(field)
+        )
+    } else {
+        artist_key_sql(field)
+    }
+}
+
 /// Lowercase without accents, so `gunther` finds Günther and `tiesto`
 /// Tiësto, like the catalog's word index already does. Same as Aurora's
 /// `search_fold`.
@@ -1442,6 +1487,7 @@ fn escape_like(value: &str) -> String {
 fn track_predicate(
     alias: &str,
     alternative: &Alternative,
+    tables: Tables,
     params: &mut Vec<Value>,
 ) -> Option<String> {
     match &alternative.matcher {
@@ -1473,7 +1519,10 @@ fn track_predicate(
             Some(format!("({narrow}({}))", parts.join(" OR ")))
         }
         Match::Country { value, exact } => {
-            let key = artist_key_sql(&format!("{alias}.album_artist_display"));
+            let key = artist_identity_key_sql(
+                &format!("{alias}.album_artist_display"),
+                tables.artist_identities,
+            );
             let normalized = value.trim().to_lowercase();
             let condition = if *exact {
                 params.push(Value::Text(normalized.clone()));
@@ -1632,7 +1681,10 @@ fn extended_predicate(
         } else {
             "Group"
         };
-        let key = artist_key_sql(&format!("{alias}.album_artist_display"));
+        let key = artist_identity_key_sql(
+            &format!("{alias}.album_artist_display"),
+            tables.artist_identities,
+        );
         let condition = match present {
             Some(true) => {
                 "(i.life_ended = 1 OR NULLIF(TRIM(i.life_end_date), '') IS NOT NULL)".to_owned()
@@ -1691,8 +1743,14 @@ fn extended_predicate(
         let (rank, query) = match field {
             Rank => ("ranked.album_rank", ranks_sql()),
             FinalRank => ("ranked.final_rank", ranks_sql()),
-            ArtistRank => ("ranked.artist_rank", artist_ranks_sql()),
-            FinalArtistRank => ("ranked.final_artist_rank", artist_ranks_sql()),
+            ArtistRank => (
+                "ranked.artist_rank",
+                artist_ranks_sql(tables.artist_identities),
+            ),
+            FinalArtistRank => (
+                "ranked.final_artist_rank",
+                artist_ranks_sql(tables.artist_identities),
+            ),
             _ => unreachable!(),
         };
         let condition = range_sql(rank, *from, *to, real, params);
@@ -1737,6 +1795,8 @@ struct Tables {
     sound: bool,
     /// `albums.rated_tracks`, which makes a Rank final.
     rated_tracks: bool,
+    /// `albums.artist_identity_key`, which separates same-name artists.
+    artist_identities: bool,
     /// Music Library's TMDB score matches and credits.
     score_credits: bool,
 }
@@ -1775,18 +1835,21 @@ fn ranks_sql() -> String {
 /// `artist_rank` is one more than the artist's fully rated albums with a higher
 /// Album Score (across all years and genres), and `final_artist_rank` is the
 /// same once every track is rated. Equal scores share a rank (1, 2, 2, 4).
-fn artist_ranks_sql() -> String {
-    "SELECT album_id, artist_rank, CASE WHEN complete THEN artist_rank END AS final_artist_rank \
-     FROM (SELECT album_id, complete, \
-         1 + COALESCE(SUM(complete) OVER (PARTITION BY artist_key ORDER BY album_score DESC \
-           RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), 0) AS artist_rank \
-       FROM (SELECT ranked_album.id AS album_id, \
-           COALESCE(NULLIF(unicode_lower(TRIM(ranked_album.album_artist_display)), ''), 'unknown artist') AS artist_key, \
-           ranked_album.album_score AS album_score, \
-           COALESCE(ranked_album.total_tracks > 0 AND ranked_album.rated_tracks >= ranked_album.total_tracks, 0) AS complete \
-         FROM albums AS ranked_album \
-         WHERE ranked_album.album_score IS NOT NULL AND COALESCE(ranked_album.rated_tracks, 0) > 0))"
-        .to_owned()
+fn artist_ranks_sql(has_artist_identities: bool) -> String {
+    let artist_key =
+        artist_identity_key_sql("ranked_album.album_artist_display", has_artist_identities);
+    format!(
+        "SELECT album_id, artist_rank, CASE WHEN complete THEN artist_rank END AS final_artist_rank \
+         FROM (SELECT album_id, complete, \
+             1 + COALESCE(SUM(complete) OVER (PARTITION BY artist_key ORDER BY album_score DESC \
+               RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), 0) AS artist_rank \
+           FROM (SELECT ranked_album.id AS album_id, \
+               {artist_key} AS artist_key, \
+               ranked_album.album_score AS album_score, \
+               COALESCE(ranked_album.total_tracks > 0 AND ranked_album.rated_tracks >= ranked_album.total_tracks, 0) AS complete \
+             FROM albums AS ranked_album \
+             WHERE ranked_album.album_score IS NOT NULL AND COALESCE(ranked_album.rated_tracks, 0) > 0))"
+    )
 }
 
 /// Appends ` AND (…)` for every group, testing albums aliased `a`.
@@ -1825,7 +1888,7 @@ fn push_album_predicates(
                     Match::ScoreGenres | Match::Country { .. }
                 )
             })
-            .filter_map(|alternative| track_predicate("search_track", alternative, params))
+            .filter_map(|alternative| track_predicate("search_track", alternative, tables, params))
             .collect();
         if !track_predicates.is_empty() {
             alternatives.push(format!(
@@ -1840,13 +1903,13 @@ fn push_album_predicates(
                 .alternatives
                 .iter()
                 .filter(|alternative| matches!(alternative.matcher, Match::Country { .. }))
-                .filter_map(|alternative| track_predicate("a", alternative, params)),
+                .filter_map(|alternative| track_predicate("a", alternative, tables, params)),
         );
 
         // The score genres have no index, so probe each candidate album's tracks.
         for alternative in &group.alternatives {
             if alternative.matcher == Match::ScoreGenres
-                && let Some(predicate) = track_predicate("score_track", alternative, params)
+                && let Some(predicate) = track_predicate("score_track", alternative, tables, params)
             {
                 alternatives.push(format!(
                     "EXISTS (SELECT 1 FROM tracks AS score_track WHERE score_track.album_id = a.id AND {predicate})"
@@ -1889,11 +1952,19 @@ pub fn album_ids(connection: &Connection, search: &Search) -> Result<HashSet<Str
             |row| row.get(0),
         )
         .map_err(|error| format!("Could not search: {error}"))?;
+    let artist_identities: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('albums') WHERE name = 'artist_identity_key')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not search: {error}"))?;
     let score_credits = has_score_credits_tables(connection)?;
     let tables = Tables {
         singles,
         sound: crate::sound::attached(connection)?,
         rated_tracks,
+        artist_identities,
         score_credits,
     };
     // Score each description once, before SQLite asks album by album.
@@ -2496,6 +2567,91 @@ mod tests {
         assert_eq!(
             order_ids(Sort::ArtistRank { descending: true }),
             ["hz5", "hz4", "hz3", "hz2", "hz1", "hz_wip", "hz_zero"]
+        );
+    }
+
+    #[test]
+    fn sorts_by_album_score_and_final_album_score_across_artists() {
+        for (query, expected) in [
+            ("sort:score", Sort::Score { descending: true }),
+            ("sort:..score", Sort::Score { descending: true }),
+            ("sort:score..", Sort::Score { descending: false }),
+            ("sort:fscore", Sort::FinalScore { descending: true }),
+            ("sort:..fscore", Sort::FinalScore { descending: true }),
+            ("sort:fscore..", Sort::FinalScore { descending: false }),
+        ] {
+            assert_eq!(split_view(query).unwrap().1.sort, Some(expected), "{query}");
+        }
+
+        let make = |id: &str, score: Option<f64>, rated: i64| crate::library::Album {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            year: Some(2000),
+            publisher: None,
+            genre: Some("Action".to_owned()),
+            total_tracks: Some(10),
+            rated_tracks: Some(rated),
+            total_seconds: None,
+            rating: None,
+            score,
+            rank: None,
+            artist_rank: None,
+            loved_tracks: None,
+            cover: None,
+            charts: Vec::new(),
+            sound: None,
+            vibe: None,
+            credit_group: None,
+            added: None,
+        };
+        let artists = vec![
+            crate::library::Artist {
+                name: "Hans Zimmer".to_owned(),
+                sort_key: "hans zimmer".to_owned(),
+                flag: None,
+                country: None,
+                albums: vec![
+                    make("solo_top", Some(64.73), 10),
+                    make("solo_mid", Some(57.00), 10),
+                    make("solo_wip", Some(72.10), 4),
+                    make("solo_unrated", None, 0),
+                ],
+            },
+            crate::library::Artist {
+                name: "Hans Zimmer & Lisa Gerrard".to_owned(),
+                sort_key: "hans zimmer & lisa gerrard".to_owned(),
+                flag: None,
+                country: None,
+                albums: vec![make("collab", Some(61.50), 10)],
+            },
+        ];
+        let all: Vec<&str> = artists
+            .iter()
+            .flat_map(|artist| &artist.albums)
+            .map(|album| album.id.as_str())
+            .collect();
+        let order_ids = |sort| {
+            wall_order(&artists, sort, 1)
+                .into_iter()
+                .map(|ix| all[ix])
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            order_ids(Sort::Score { descending: true }),
+            ["solo_wip", "solo_top", "collab", "solo_mid", "solo_unrated"]
+        );
+        assert_eq!(
+            order_ids(Sort::Score { descending: false }),
+            ["solo_mid", "collab", "solo_top", "solo_wip", "solo_unrated"]
+        );
+        assert_eq!(
+            order_ids(Sort::FinalScore { descending: true }),
+            ["solo_top", "collab", "solo_mid", "solo_wip", "solo_unrated"]
+        );
+        assert_eq!(
+            order_ids(Sort::FinalScore { descending: false }),
+            ["solo_mid", "collab", "solo_top", "solo_wip", "solo_unrated"]
         );
     }
 
