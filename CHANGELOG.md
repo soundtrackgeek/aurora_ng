@@ -2,6 +2,12 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.35.1] - 2026-12-10
+
+### Changed
+
+- **Best-first direction for `sort:score..` and `sort:fscore..`**: `sort:score..` and `sort:fscore..` now sort highest Album Score first (matching `sort:score` / `sort:fscore` and the best-first convention of `sort:rank..`, `sort:frank..`, `sort:arank..`, and `sort:afrank..`), while `sort:..score` and `sort:..fscore` sort lowest Album Score first, matching Aurora 0.86.1.
+
 ## [0.35.0] - 2026-12-10
 
 ### Added

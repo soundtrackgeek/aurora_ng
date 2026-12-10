@@ -4,7 +4,7 @@
 
 Aurora NG is [Aurora](https://github.com/soundtrackgeek/aurora) rebuilt as a native Rust app with [GPUI](https://gpui.rs), the GPU-accelerated UI framework behind the Zed editor.
 
-Version **0.35.0** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
+Version **0.35.1** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
 
 ## What it does
 
@@ -32,8 +32,8 @@ Version **0.35.0** browses and searches your library, shows a wall of album cove
   | `sort:random` | Shuffled. Press **Enter** in the search box or click **Shuffle** for a new draw |
   | `sort:year..` / `sort:..year` | Oldest first / newest first; albums without a year go last |
   | `sort:added..` / `sort:..added` | Order added to the library, oldest / most recently added first (uses Aurora's recorded album additions when present, falling back to Music Library track order) |
-  | `sort:score` / `sort:..score` / `sort:score..` | Album Score, highest first (`sort:score` or `sort:..score`) or lowest first (`sort:score..`); albums without a score go last |
-  | `sort:fscore` / `sort:..fscore` / `sort:fscore..` | Final Album Score only (100%-rated albums), highest / lowest first (for example `aartist:Hans Zimmer AND sort:fscore`); albums still being rated and unrated albums go last |
+  | `sort:score` / `sort:..score` | Album Score, highest / lowest first (`sort:score..` is the same as `sort:score`); albums without a score go last |
+  | `sort:fscore` / `sort:..fscore` | Final Album Score only (100%-rated albums), highest / lowest first (`sort:fscore..` is the same as `sort:fscore`, for example `aartist:Hans Zimmer AND sort:fscore..`); albums still being rated and unrated albums go last |
   | `sort:album az` / `sort:album za` | Album title A–Z / Z–A (`sort:albums` works too) |
   | `sort:aartist az` / `sort:aartist za` | Album artist A–Z / Z–A |
   | `sort:az` / `sort:za` | Short for `sort:album az` / `sort:album za` |

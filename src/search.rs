@@ -838,13 +838,13 @@ pub enum Sort {
     AlbumArtist {
         descending: bool,
     },
-    /// Album Score, highest first (`sort:score` / `sort:..score`) or lowest
-    /// first (`sort:score..`). Albums without a score go last either way.
+    /// Album Score, highest first (`sort:score` / `sort:score..`) or lowest
+    /// first (`sort:..score`). Albums without a score go last either way.
     Score {
         descending: bool,
     },
-    /// Final Album Score only (`sort:fscore` / `sort:..fscore` /
-    /// `sort:fscore..`): albums still being rated and unrated albums go last.
+    /// Final Album Score only (`sort:fscore` / `sort:fscore..` /
+    /// `sort:..fscore`): albums still being rated and unrated albums go last.
     FinalScore {
         descending: bool,
     },
@@ -959,10 +959,10 @@ fn parse_sort(value: &str, descending: bool) -> Result<Sort, String> {
         "..year" => Sort::YearDescending,
         "added.." => Sort::Added { descending: false },
         "..added" => Sort::Added { descending: true },
-        "score" | "..score" => Sort::Score { descending: true },
-        "score.." => Sort::Score { descending: false },
-        "fscore" | "..fscore" => Sort::FinalScore { descending: true },
-        "fscore.." => Sort::FinalScore { descending: false },
+        "score" | "score.." => Sort::Score { descending: true },
+        "..score" => Sort::Score { descending: false },
+        "fscore" | "fscore.." => Sort::FinalScore { descending: true },
+        "..fscore" => Sort::FinalScore { descending: false },
         "rank" | "rank.." => Sort::Rank { descending: false },
         "..rank" => Sort::Rank { descending: true },
         "frank" | "frank.." => Sort::FinalRank { descending: false },
@@ -2574,11 +2574,11 @@ mod tests {
     fn sorts_by_album_score_and_final_album_score_across_artists() {
         for (query, expected) in [
             ("sort:score", Sort::Score { descending: true }),
-            ("sort:..score", Sort::Score { descending: true }),
-            ("sort:score..", Sort::Score { descending: false }),
+            ("sort:score..", Sort::Score { descending: true }),
+            ("sort:..score", Sort::Score { descending: false }),
             ("sort:fscore", Sort::FinalScore { descending: true }),
-            ("sort:..fscore", Sort::FinalScore { descending: true }),
-            ("sort:fscore..", Sort::FinalScore { descending: false }),
+            ("sort:fscore..", Sort::FinalScore { descending: true }),
+            ("sort:..fscore", Sort::FinalScore { descending: false }),
         ] {
             assert_eq!(split_view(query).unwrap().1.sort, Some(expected), "{query}");
         }
