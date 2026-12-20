@@ -2,6 +2,12 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.35.2] - 2026-12-20
+
+### Fixed
+
+- **Faster, accent-accurate quoted exact searches (e.g. `album:"animal"`, `album:"drommesang"`)**: `push_album_predicates` in `src/search.rs` now evaluates exact quoted text searches directly against `track_search_fts` content columns using exact folded tokens instead of prefix wildcards (`"animal"*`) followed by random primary-key lookups into `tracks` — eliminating multi-second stalls on common words like `title:"love"`. Folded tokens are also expanded back to the non-decomposing Latin characters that SQLite FTS5's `unicode61` tokenizer does not fold (`æ`, `œ`, `ß`, `þ`, `ø`, `ð`, `đ`, `ł`, `ı`), fixing missed exact matches such as `album:"drommesang"`, `album:"agaetis byrjun"`, `album:"strasse"`, and `title:"saeglopur"`. Punctuation-only values safely fall back to `track_predicate`.
+
 ## [0.35.1] - 2026-12-10
 
 ### Changed
