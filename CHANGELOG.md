@@ -2,6 +2,16 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.35.3] - 2026-12-26
+
+### Added
+
+- **Sync error log**: every time Music Library fails to pick up a rating or Love change, the time, file, error and whether it was seen as temporary are added to `%LOCALAPPDATA%\aurora_ng\sync-errors.jsonl`, so the cause can be found afterwards. The oldest entries are dropped past 256 KB.
+
+### Fixed
+
+- **Ratings reach Music Library sooner after a temporary failure**: a sync that gave way to other work in Music Library, could not be watched, or found Music Library missing while it was being updated is now tried again after 30 seconds instead of 10 minutes, matching Aurora. Until the sync succeeds, Aurora shows the old rating.
+
 ## [0.35.2] - 2026-12-20
 
 ### Fixed

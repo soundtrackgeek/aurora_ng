@@ -19,6 +19,7 @@ mod settings;
 mod shortcuts;
 mod sound;
 mod sound_map;
+mod sync_errors;
 mod text_input;
 mod update;
 mod vibe;

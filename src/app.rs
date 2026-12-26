@@ -14,6 +14,7 @@ use crate::{
     settings::{self, SavedWindow, Settings},
     shortcuts,
     sound_map::SoundMap,
+    sync_errors,
     text_input::{InputEvent, TextInput},
     update::{self, Release},
     waveform::Waveform,
@@ -2419,12 +2420,17 @@ impl AuroraApp {
                     self.set_rating_status("Saved".to_owned(), false);
                 }
             }
-            (RatingJob::Sync { .. }, Err(error)) => {
+            (RatingJob::Sync { path, .. }, Err(error)) => {
                 // The others would most likely fail the same way; they stay
                 // pending and are tried again later.
                 self.rating_jobs
                     .retain(|job| !matches!(job, RatingJob::Sync { .. }));
                 let temporary = music_library::is_temporary(&error);
+                if let Some(log) = sync_errors::default_path() {
+                    // The change stays pending either way; only the log misses it.
+                    let _ =
+                        sync_errors::append(&log, &path, &error, temporary, rating_log::now_ms());
+                }
                 self.next_rating_sync = Instant::now()
                     + if temporary {
                         RATING_SYNC_RETRY

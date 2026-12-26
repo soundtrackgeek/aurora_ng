@@ -4,7 +4,7 @@
 
 Aurora NG is [Aurora](https://github.com/soundtrackgeek/aurora) rebuilt as a native Rust app with [GPUI](https://gpui.rs), the GPU-accelerated UI framework behind the Zed editor.
 
-Version **0.35.2** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
+Version **0.35.3** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
 
 ## What it does
 
@@ -76,7 +76,7 @@ Version **0.35.2** browses and searches your library, shows a wall of album cove
   1. The rating is written into the MP3 itself, as the `POPM` frame MusicBee and Aurora use (owner `MusicBee`; 1★ = 1, 2★ = 64, 3★ = 128, 4★ = 196, 5★ = 255). An old Windows-style `Default` rating frame is replaced; other players' rating frames and every other tag are kept. The new tag goes into a hidden working copy next to the MP3, which is checked (the rating reads back, every other tag and the audio itself are unchanged) and then swapped in with one atomic replace, so the MP3 is never left half written.
   2. Music Library is then asked to read that one file again, through the same bridge Aurora uses (`music-library.exe --aurora-bridge`). It updates its catalog: the track's rating, and the album's rating and Album Score, which the app then shows. Aurora NG still never writes the catalog itself.
 
-  The new rating shows right away. When Music Library can't be reached or is busy, the rating stays in the MP3 and in `%LOCALAPPDATA%\aurora_ng\pending-ratings.json`, keeps showing, and is handed to Music Library again every 30 seconds, also after a restart; the now-playing bar says how many are waiting. Only MP3s can be rated. Music Library must be installed in `%LOCALAPPDATA%\Music Library` (or set `AURORA_MUSIC_LIBRARY_EXE` to its `music-library.exe`, as for Aurora).
+  The new rating shows right away. When Music Library can't be reached or is busy, the rating stays in the MP3 and in `%LOCALAPPDATA%\aurora_ng\pending-ratings.json`, keeps showing, and is handed to Music Library again every 30 seconds, also after a restart; the now-playing bar says how many are waiting. If Music Library turns the file down for another reason, the next try is after 10 minutes. Every failed try is added to `%LOCALAPPDATA%\aurora_ng\sync-errors.jsonl` with the time, the file, the error and whether it was seen as temporary; the oldest entries are dropped when the file grows past 256 KB. Only MP3s can be rated. Music Library must be installed in `%LOCALAPPDATA%\Music Library` (or set `AURORA_MUSIC_LIBRARY_EXE` to its `music-library.exe`, as for Aurora).
 - **Love tracks**: click the heart next to a track to love it, and click a filled heart to take Love away again: in the album's details on the cover wall, or next to the playing track in the now-playing bar. Love is saved the same way as a rating (into the MP3 first, then into Music Library). A banned track becomes loved.
 - **Shortcuts that work everywhere**: the same keys as Aurora, working even while another program has focus. Rating and Love always go to the track that is **playing**, never to the one selected in the window.
 

@@ -113,10 +113,14 @@ pub fn is_temporary(error: &str) -> bool {
         "already running",
         "being used by another process",
         "could not start music library",
+        "could not wait for music library",
+        // The installer replaces the program while Music Library updates.
+        "music library was not found",
         "did not answer",
         "took too long",
         "database is locked",
         "interrupted",
+        "yielded to a foreground operation",
         "busy",
     ]
     .iter()
@@ -397,6 +401,21 @@ mod tests {
         .unwrap();
         let error = read_response::<SyncResult>(&path, "sync").err().unwrap();
         assert!(is_temporary(&error), "{error}");
+    }
+
+    #[test]
+    fn retries_soon_after_what_aurora_sees_as_temporary() {
+        for error in [
+            "Music Library: Background sync yielded to a foreground operation (importFailed)",
+            "Music Library: Background sync was interrupted (importFailed)",
+            "Could not wait for Music Library: denied",
+            r"Music Library was not found at C:\music-library.exe; install it.",
+        ] {
+            assert!(is_temporary(error), "{error}");
+        }
+        assert!(!is_temporary(
+            "Music Library: Changed tag-sync audio could not be verified: a.mp3 (validationFailed)"
+        ));
     }
 
     /// Asks the real Music Library to re-read an MP3 that has not changed,
