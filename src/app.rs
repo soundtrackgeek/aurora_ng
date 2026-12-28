@@ -82,7 +82,7 @@ pub(crate) mod color {
     pub const ERROR: u32 = 0xf87171;
     pub const STAR: u32 = 0xfbbf24;
     pub const LOVE: u32 = 0xf472b6;
-    /// Chart labels, like "BB" and "UK" after a track's title.
+    /// Chart labels, like "HOT" and "UK" after a track's title.
     pub const CHART: u32 = 0xc084fc;
     /// The flame on an album's most-listened tracks on Last.fm.
     pub const FLAME: u32 = 0xfb923c;

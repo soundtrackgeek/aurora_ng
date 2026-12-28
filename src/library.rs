@@ -55,7 +55,10 @@ pub struct Album {
 /// The charts Music Library matches the library against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chart {
+    /// Billboard's annual list.
     Billboard,
+    /// The best week on the Billboard Hot 100 (see `hot_100`).
+    Hot100,
     OfficialUk,
     VgLista,
     TiISkuddet,
@@ -65,7 +68,7 @@ pub enum Chart {
 impl Chart {
     /// Track charts, in the order Aurora shows them.
     const SINGLES: [Chart; 5] = [
-        Chart::Billboard,
+        Chart::Hot100,
         Chart::OfficialUk,
         Chart::VgLista,
         Chart::TiISkuddet,
@@ -74,10 +77,11 @@ impl Chart {
     /// Album charts, in the order Aurora shows them.
     const ALBUMS: [Chart; 3] = [Chart::Billboard, Chart::OfficialUk, Chart::VgLista];
 
-    /// "BB", as Aurora labels a track's chart.
+    /// "HOT", as Aurora labels a track's chart.
     pub fn short_label(self) -> &'static str {
         match self {
             Chart::Billboard => "BB",
+            Chart::Hot100 => "HOT",
             Chart::OfficialUk => "UK",
             Chart::VgLista => "VG",
             Chart::TiISkuddet => "TI",
@@ -88,7 +92,7 @@ impl Chart {
     /// The flag Aurora shows for an album chart.
     pub fn flag(self) -> &'static str {
         match self {
-            Chart::Billboard => "flags/us.svg",
+            Chart::Billboard | Chart::Hot100 => "flags/us.svg",
             Chart::OfficialUk => "flags/gb.svg",
             Chart::VgLista | Chart::TiISkuddet | Chart::Norsktoppen => "flags/no.svg",
         }
@@ -483,22 +487,30 @@ impl Catalog {
                         COALESCE(NULLIF(TRIM(t.display_artist), ''), t.album_artist_display),
                         t.disc_number, t.track_number, t.time_seconds, t.file_path, t.filename,
                         t.normalized_rating, t.love,
-                        t.billboard_single_rank, t.official_uk_rank, t.vg_lista_rank,
+                        t.official_uk_rank, t.vg_lista_rank,
                         t.ti_i_skuddet_rank, t.norsktoppen_rank, {single}
                  FROM tracks t
                  WHERE t.album_id = ?1
                  ORDER BY COALESCE(t.disc_number, 1), t.track_number, t.filename"
             ))
             .map_err(|error| format!("Could not read tracks: {error}"))?;
+        let hot_100 = crate::hot_100::index(&self.connection)
+            .map_err(|error| format!("Could not read the Billboard Hot 100: {error}"))?;
         statement
             .query_map([album_id], |row| {
                 let directory: String = row.get(6)?;
                 let filename: String = row.get(7)?;
+                let title: Option<String> = row.get(1)?;
+                let artist: Option<String> = row.get(2)?;
+                let hot_peak = hot_100.peak(
+                    artist.as_deref().unwrap_or_default(),
+                    title.as_deref().unwrap_or_default(),
+                );
                 Ok(Track {
                     id: row.get(0)?,
                     album_id: album_id.to_owned(),
-                    title: non_empty(row.get(1)?).unwrap_or_else(|| filename.clone()),
-                    artist: non_empty(row.get(2)?).unwrap_or_else(|| "Unknown Artist".to_owned()),
+                    title: non_empty(title).unwrap_or_else(|| filename.clone()),
+                    artist: non_empty(artist).unwrap_or_else(|| "Unknown Artist".to_owned()),
                     disc: row.get(3)?,
                     number: row.get(4)?,
                     duration_seconds: row.get(5)?,
@@ -508,14 +520,14 @@ impl Catalog {
                     charts: chart_peaks(
                         &Chart::SINGLES,
                         &[
+                            hot_peak,
                             row.get(10)?,
                             row.get(11)?,
                             row.get(12)?,
                             row.get(13)?,
-                            row.get(14)?,
                         ],
                     ),
-                    single: row.get(15)?,
+                    single: row.get(14)?,
                     popular: None,
                 })
             })
@@ -716,6 +728,7 @@ pub fn assign_ranks(artists: &mut [Artist]) {
 /// `unicode_lower`, which Music Library defines in its catalog and uses in
 /// artist keys; SQLite's own `lower` only knows ASCII.
 pub fn register_functions(connection: &Connection) -> Result<(), String> {
+    crate::hot_100::register(connection)?;
     connection
         .create_scalar_function(
             "unicode_lower",
@@ -1060,7 +1073,13 @@ mod tests {
             filename, billboard_single_rank, official_uk_rank, vg_lista_rank, ti_i_skuddet_rank)
             VALUES (1, 'thriller', 'Billie Jean', 'Michael Jackson', 6, 'D:\', '06.mp3', 2, 1, 5, 3),
                    (2, 'thriller', 'Baby Be Mine', 'Michael Jackson', 2, 'D:\', '02.mp3', NULL, NULL, NULL, NULL),
-                   (3, 'thriller', ' Human Nature', 'Michael Jackson', 7, 'D:\', '07.mp3', 118, NULL, NULL, NULL);";
+                   (3, 'thriller', ' Human Nature', 'Michael Jackson', 7, 'D:\', '07.mp3', 118, NULL, NULL, NULL);
+        CREATE TABLE published_chart_books (id INTEGER, chart TEXT);
+        INSERT INTO published_chart_books VALUES (1, 'Billboard Hot 100');
+        CREATE TABLE published_chart_entries (book_id INTEGER, artist TEXT, title TEXT,
+            position INTEGER, peak_position TEXT);
+        INSERT INTO published_chart_entries VALUES (1, 'Michael Jackson', 'Billie Jean', 4, '1'),
+            (1, 'Michael Jackson', 'Human Nature', 7, '');";
 
     fn catalog(singles: bool) -> Catalog {
         let connection = Connection::open_in_memory().unwrap();
@@ -1129,11 +1148,11 @@ mod tests {
                 ("Baby Be Mine", vec![], false),
                 (
                     "Billie Jean",
-                    vec![("BB", 2), ("UK", 1), ("VG", 5), ("TI", 3)],
+                    vec![("HOT", 1), ("UK", 1), ("VG", 5), ("TI", 3)],
                     true
                 ),
                 // Keys are trimmed, as Music Library trims them.
-                ("Human Nature", vec![("BB", 118)], true),
+                ("Human Nature", vec![("HOT", 7)], true),
             ]
         );
     }

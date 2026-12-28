@@ -3,9 +3,11 @@
 
 mod app;
 mod audio;
+mod chart_identity;
 mod covers;
 mod flags;
 mod history;
+mod hot_100;
 mod id3_write;
 mod install;
 mod library;

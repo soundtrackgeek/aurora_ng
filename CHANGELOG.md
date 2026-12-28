@@ -2,6 +2,16 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.36.0] - 2026-12-28
+
+### Added
+
+- `hot:` in the search finds albums by the weekly Billboard Hot 100, as in Aurora 0.89.0: `hot:1` finds albums with a song that was number one in any week, as `suk:1` does for the Official UK chart. `sbb:` still reads Billboard's annual list, where 1 is the song of the year. Each side of a double A-side such as "Come Together / Something" counts.
+
+### Changed
+
+- Tracks show their weekly Hot 100 peak as **HOT** instead of the annual Billboard rank as **BB**, so it compares with **UK**, **VG**, **TI** and **NT**. Songs that are only on Billboard's annual list, such as those from before the Hot 100 began in 1958, no longer have a US label.
+
 ## [0.35.3] - 2026-12-26
 
 ### Added

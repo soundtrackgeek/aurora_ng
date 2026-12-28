@@ -70,6 +70,9 @@ enum Extended {
     SingleVg,
     SingleTi,
     SingleNt,
+    /// `hot:`: albums with a track whose best week on the Billboard Hot 100 is
+    /// in that range (see `hot_100`).
+    Hot100,
 }
 
 impl Extended {
@@ -167,6 +170,7 @@ impl Field {
             "svg" => Self::Extended(Extended::SingleVg),
             "sti" => Self::Extended(Extended::SingleTi),
             "snt" => Self::Extended(Extended::SingleNt),
+            "hot" => Self::Extended(Extended::Hot100),
             "artist" => Self::Artist,
             "aartist" => Self::AlbumArtist,
             "album" => Self::Album,
@@ -405,8 +409,10 @@ fn split_field(value: &str) -> Option<(Field, &str)> {
 
 fn parse_extended(field: Extended, value: &str) -> Result<Match, String> {
     use Extended::*;
-    if (matches!(field, Dissolved | Dead | Billboard | Uk | Vg | Ti | Nt)
-        || field.single_column().is_some())
+    if (matches!(
+        field,
+        Dissolved | Dead | Billboard | Uk | Vg | Ti | Nt | Hot100
+    ) || field.single_column().is_some())
         && matches!(value.to_ascii_lowercase().as_str(), "yes" | "no")
     {
         return Ok(Match::Extended {
@@ -1859,6 +1865,15 @@ fn extended_predicate(
             exists
         });
     }
+    if *field == Hot100 {
+        params.push(real(from.unwrap_or(1.0)));
+        params.push(real(to.unwrap_or(f64::from(i32::MAX))));
+        let not = if *present == Some(false) { "NOT " } else { "" };
+        return Some(format!(
+            "{alias}.id {not}IN {}",
+            crate::hot_100::tracks_sql("album_id")
+        ));
+    }
     if matches!(field, Rank | FinalRank | ArtistRank | FinalArtistRank) {
         // Older catalogs have no `rated_tracks`: nothing is ranked against, so
         // no album has a Rank.
@@ -3254,6 +3269,54 @@ mod tests {
         assert_eq!(ids(&connection, "sti:no").len(), 6);
         assert_eq!(ids(&connection, "snt:no").len(), 8);
         assert!(parse("sti:0..5").is_err());
+    }
+
+    #[test]
+    fn hot_searches_the_weekly_hot_100_peak() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("catalog.sqlite3")).unwrap();
+        connection
+            .execute_batch(crate::hot_100::tests::CHARTS)
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE albums (id TEXT);
+                 INSERT INTO albums VALUES ('abbey'), ('artist'), ('other');
+                 CREATE TABLE tracks (id INTEGER, album_id TEXT, display_artist TEXT, title TEXT, billboard_single_rank INTEGER);
+                 INSERT INTO tracks VALUES
+                   (1, 'abbey', 'The Beatles', 'Something', 30),
+                   (2, 'artist', 'Artist', 'Song', 1),
+                   (3, 'other', 'Other', 'Song', NULL);",
+            )
+            .unwrap();
+        crate::library::register_functions(&connection).unwrap();
+        // The weekly peak, not the annual Billboard rank `sbb:` reads.
+        assert_eq!(ids(&connection, "hot:1"), ["abbey"]);
+        assert_eq!(ids(&connection, "sbb:1"), ["artist"]);
+        assert_eq!(ids(&connection, "hot:..10"), ["abbey", "artist"]);
+        assert_eq!(ids(&connection, "hot:2.. AND sbb:1"), ["artist"]);
+        assert_eq!(ids(&connection, "hot:no"), ["other"]);
+        assert_eq!(ids(&connection, "NOT hot:1"), ["artist", "other"]);
+        assert!(parse("hot:0").is_err());
+    }
+
+    /// `cargo test --release real_hot_100 -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_hot_100_counts() {
+        let path = std::path::PathBuf::from(std::env::var("APPDATA").unwrap())
+            .join("com.local.musiclibrary/music-library.sqlite3");
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        crate::library::register_functions(&connection).unwrap();
+        for query in ["hot:1", "hot:1", "hot:no"] {
+            let start = std::time::Instant::now();
+            println!(
+                "{query}: {} in {:?}",
+                ids(&connection, query).len(),
+                start.elapsed()
+            );
+        }
     }
 
     #[test]

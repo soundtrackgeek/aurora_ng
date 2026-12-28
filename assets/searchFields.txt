@@ -37,7 +37,8 @@ uk|Official UK chart|uk:yes
 vg|VG-lista chart|vg:yes
 ti|Ti i skuddet chart|ti:yes|s
 nt|Norsktoppen chart|nt:yes|s
-sbb|Billboard singles chart|sbb:..5
+hot|Billboard Hot 100 weekly peak|hot:1
+sbb|Billboard year-end singles rank|sbb:..5
 suk|Official UK singles chart|suk:yes
 svg|VG-lista singles chart|svg:yes
 sti|Ti i skuddet singles chart|sti:yes
