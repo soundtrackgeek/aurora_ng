@@ -53,8 +53,8 @@ enum Extended {
     Rank,
     /// `frank:`: only a final Rank, once every track is rated.
     FinalRank,
-    /// `arank:`: the album's Rank among its artist's fully rated albums,
-    /// provisional or final (shown on the cover once at least one track is rated).
+    /// `arank:`: the album's Rank among its artist's fully rated albums
+    /// in the same pool, provisional or final (shown on the cover once at least one track is rated).
     ArtistRank,
     /// `afrank:`: only a final artist Rank, once every track is rated.
     FinalArtistRank,
@@ -1941,17 +1941,25 @@ struct Tables {
     score_credits: bool,
 }
 
+/// `library::rank_pool` in SQL, for the albums aliased `ranked_album`: 1 for
+/// scores, 2 for soundtracks and 0 for everything else.
+fn rank_pool_sql() -> String {
+    let genre = "lower(trim(COALESCE(ranked_album.canonical_genre, '')))";
+    let scores = SCORE_GENRES
+        .iter()
+        .map(|genre| format!("'{genre}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("CASE WHEN {genre} = 'soundtrack' THEN 2 WHEN {genre} IN ({scores}) THEN 1 ELSE 0 END")
+}
+
 /// `album_id`, `album_rank` and `final_rank` for every album with an Album
 /// Score and a year, as `library::assign_ranks` gives them: `album_rank` is one
 /// more than the fully rated albums of its year and pool with a higher score
 /// (none when its pool has no fully rated album yet), and `final_rank` the same
 /// once every track is rated. Equal scores share a rank (1, 2, 2, 4).
 fn ranks_sql() -> String {
-    let scores = SCORE_GENRES
-        .iter()
-        .map(|genre| format!("'{genre}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let pool = rank_pool_sql();
     // EXCLUDE GROUP leaves out the album and its equal scores: the fully rated
     // albums that remain all score higher.
     format!(
@@ -1963,8 +1971,7 @@ fn ranks_sql() -> String {
            FROM (SELECT ranked_album.id AS album_id, ranked_album.year AS year, \
                ranked_album.album_score AS album_score, \
                COALESCE(ranked_album.total_tracks > 0 AND ranked_album.rated_tracks >= ranked_album.total_tracks, 0) AS complete, \
-               CASE lower(trim(COALESCE(ranked_album.canonical_genre, ''))) WHEN 'soundtrack' THEN 2 \
-                    ELSE CASE WHEN lower(trim(COALESCE(ranked_album.canonical_genre, ''))) IN ({scores}) THEN 1 ELSE 0 END END AS pool \
+               {pool} AS pool \
              FROM albums AS ranked_album \
              WHERE ranked_album.year IS NOT NULL AND ranked_album.album_score IS NOT NULL))"
     )
@@ -1973,18 +1980,20 @@ fn ranks_sql() -> String {
 /// `album_id`, `artist_rank` and `final_artist_rank` for every album with an
 /// Album Score and at least one rated track, matching `library::assign_ranks`:
 /// `artist_rank` is one more than the artist's fully rated albums with a higher
-/// Album Score (across all years and genres), and `final_artist_rank` is the
+/// Album Score (across all years, in the same pool), and `final_artist_rank` is the
 /// same once every track is rated. Equal scores share a rank (1, 2, 2, 4).
 fn artist_ranks_sql(has_artist_identities: bool) -> String {
     let artist_key =
         artist_identity_key_sql("ranked_album.album_artist_display", has_artist_identities);
+    let pool = rank_pool_sql();
     format!(
         "SELECT album_id, artist_rank, CASE WHEN complete THEN artist_rank END AS final_artist_rank \
          FROM (SELECT album_id, complete, \
-             1 + COALESCE(SUM(complete) OVER (PARTITION BY artist_key ORDER BY album_score DESC \
+             1 + COALESCE(SUM(complete) OVER (PARTITION BY artist_key, pool ORDER BY album_score DESC \
                RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), 0) AS artist_rank \
            FROM (SELECT ranked_album.id AS album_id, \
                {artist_key} AS artist_key, \
+               {pool} AS pool, \
                ranked_album.album_score AS album_score, \
                COALESCE(ranked_album.total_tracks > 0 AND ranked_album.rated_tracks >= ranked_album.total_tracks, 0) AS complete \
              FROM albums AS ranked_album \
@@ -2582,14 +2591,18 @@ mod tests {
                         (108, 'kw_wip', 'You Came', 'Kim Wilde');",
             )
             .unwrap();
-        // Final artist ranks: one #1 per artist, provisional albums excluded.
-        assert_eq!(ids(&connection, "afrank:1"), ["hz1", "kw1"]);
-        assert_eq!(ids(&connection, "afrank:3..5"), ["hz3", "hz4", "hz5"]);
-        assert_eq!(ids(&connection, "afrank:..3"), ["hz1", "hz2", "hz3", "kw1"]);
+        // Final artist ranks: one #1 per artist and pool (hz4 is a soundtrack, the
+        // other hz albums are scores), provisional albums excluded.
+        assert_eq!(ids(&connection, "afrank:1"), ["hz1", "hz4", "kw1"]);
+        assert_eq!(ids(&connection, "afrank:3..5"), ["hz3", "hz5"]);
+        assert_eq!(
+            ids(&connection, "afrank:..3"),
+            ["hz1", "hz2", "hz3", "hz4", "kw1"]
+        );
         // arank: includes provisional ranks too; zero rated tracks never match.
         assert_eq!(
             ids(&connection, "arank:1"),
-            ["hz1", "hz_wip", "kw1", "kw_wip"]
+            ["hz1", "hz4", "hz_wip", "kw1", "kw_wip"]
         );
         assert!(!ids(&connection, "arank:1..").contains(&"hz_zero".to_owned()));
         // Provisional #1 only via AND NOT afrank:1..
@@ -2701,19 +2714,19 @@ mod tests {
         };
         assert_eq!(
             order_ids(Sort::FinalArtistRank { descending: false }),
-            ["hz1", "hz2", "hz3", "hz4", "hz5", "hz_wip", "hz_zero"]
+            ["hz1", "hz4", "hz2", "hz3", "hz5", "hz_wip", "hz_zero"]
         );
         assert_eq!(
             order_ids(Sort::FinalArtistRank { descending: true }),
-            ["hz5", "hz4", "hz3", "hz2", "hz1", "hz_wip", "hz_zero"]
+            ["hz5", "hz3", "hz2", "hz4", "hz1", "hz_wip", "hz_zero"]
         );
         assert_eq!(
             order_ids(Sort::ArtistRank { descending: false }),
-            ["hz_wip", "hz1", "hz2", "hz3", "hz4", "hz5", "hz_zero"]
+            ["hz_wip", "hz1", "hz4", "hz2", "hz3", "hz5", "hz_zero"]
         );
         assert_eq!(
             order_ids(Sort::ArtistRank { descending: true }),
-            ["hz5", "hz4", "hz3", "hz2", "hz1", "hz_wip", "hz_zero"]
+            ["hz5", "hz3", "hz2", "hz4", "hz1", "hz_wip", "hz_zero"]
         );
     }
 

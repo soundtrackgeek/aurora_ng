@@ -27,8 +27,8 @@ pub struct Album {
     /// The album's place by Album Score among its year's fully rated albums
     /// in the same genre pool; see [`assign_ranks`].
     pub rank: Option<u32>,
-    /// The album's place by Album Score among its artist's fully rated albums,
-    /// shown on the cover once at least one track is rated; see [`assign_ranks`].
+    /// The album's place by Album Score among its artist's fully rated albums
+    /// in the same genre pool, shown on the cover once at least one track is rated; see [`assign_ranks`].
     pub artist_rank: Option<u32>,
     /// How many of the album's tracks are marked Love.
     pub loved_tracks: Option<i64>,
@@ -672,7 +672,7 @@ pub fn rank_pool(genre: Option<&str>) -> RankPool {
 /// Gives every album with an Album Score and a year its Rank: 1 for the
 /// highest Album Score of its year and pool. Only the Album Score counts, not
 /// the rating. Albums with the same score share a rank, and the next one
-/// skips ahead (1, 2, 2, 4).
+/// skips ahead (1, 2, 2, 4). Artist Rank uses the same pools per artist.
 pub fn assign_ranks(artists: &mut [Artist]) {
     let mut pools: std::collections::HashMap<(i64, RankPool), Vec<f64>> =
         std::collections::HashMap::new();
@@ -703,21 +703,29 @@ pub fn assign_ranks(artists: &mut [Artist]) {
     }
 
     // Artist Rank: each album's place by Album Score among its artist's fully
-    // rated albums, across all years and genres. Only shown once at least one
-    // track is rated; partly rated albums are placed among the artist's
+    // rated albums of the same pool, across all years. Only shown once at least
+    // one track is rated; partly rated albums are placed among the artist's
     // finished albums without pushing them down.
     for artist in artists.iter_mut() {
-        let mut finished: Vec<f64> = artist
-            .albums
-            .iter()
-            .filter(|album| album.is_fully_rated())
-            .filter_map(|album| album.score)
-            .collect();
-        finished.sort_by(|a, b| b.total_cmp(a));
+        let mut finished: std::collections::HashMap<RankPool, Vec<f64>> =
+            std::collections::HashMap::new();
+        for album in artist.albums.iter().filter(|album| album.is_fully_rated()) {
+            if let Some(score) = album.score {
+                finished
+                    .entry(rank_pool(album.genre.as_deref()))
+                    .or_default()
+                    .push(score);
+            }
+        }
         for album in &mut artist.albums {
             album.artist_rank = match album.score {
                 Some(score) if album.has_rated_tracks() => {
-                    Some(finished.partition_point(|&other| other > score + 1e-9) as u32 + 1)
+                    let higher = finished
+                        .get(&rank_pool(album.genre.as_deref()))
+                        .map_or(0, |scores| {
+                            scores.iter().filter(|&&other| other > score + 1e-9).count()
+                        });
+                    Some(higher as u32 + 1)
                 }
                 _ => None,
             };
@@ -927,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn assigns_artist_ranks_across_years_and_genres_without_pushing_finished_down() {
+    fn assigns_artist_ranks_across_years_within_a_pool_without_pushing_finished_down() {
         let mut artists = vec![
             Artist {
                 name: "Hans Zimmer".to_owned(),
@@ -935,13 +943,13 @@ mod tests {
                 flag: None,
                 country: None,
                 albums: vec![
-                    // Final #1 (Drama, 2010)
+                    // Final #1 score (Drama, 2010)
                     ranked(Some(2010), "Drama", Some(90.0), Some(100)),
-                    // Final #2 tied (Soundtrack, no year)
+                    // Final #1 soundtrack (no year)
                     ranked(None, "Soundtrack", Some(70.0), Some(80)),
-                    // Final #2 tied (Rock, 1995)
+                    // Final #1 outside scores and soundtracks (Rock, 1995)
                     ranked(Some(1995), "Rock", Some(70.0), Some(80)),
-                    // Final #4 (Action, 2008)
+                    // Final #2 score (Action, 2008)
                     ranked(Some(2008), "Action", Some(40.0), Some(60)),
                     // Partially rated (3/10) outscoring #1: provisional #1, never pushes #1 down.
                     Album {
@@ -993,9 +1001,9 @@ mod tests {
             zimmer,
             [
                 Some(1),
+                Some(1),
+                Some(1),
                 Some(2),
-                Some(2),
-                Some(4),
                 Some(1),
                 Some(2),
                 None,
