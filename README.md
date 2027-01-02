@@ -4,7 +4,7 @@
 
 Aurora NG is [Aurora](https://github.com/soundtrackgeek/aurora) rebuilt as a native Rust app with [GPUI](https://gpui.rs), the GPU-accelerated UI framework behind the Zed editor.
 
-Version **0.36.1** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
+Version **0.36.2** browses and searches your library, shows a wall of album covers with their artist rank, chart positions, singles and most popular tracks, plays music, rates and loves tracks (also with Windows-wide shortcuts), counts your plays together with Aurora and Music Library, and keeps itself up to date.
 
 ## What it does
 
@@ -121,6 +121,8 @@ Aurora NG reads the same catalog as Aurora: Music Library's database at
 ```
 %APPDATA%\com.local.musiclibrary\music-library.sqlite3
 ```
+
+Names, years and genres come from the tags in the catalog, never from folder or file names. When Music Library picks up a change, such as an album retagged or renamed in Aurora, Aurora NG shows it within a few seconds. An active search keeps its albums until you press Enter in the search box.
 
 It opens the catalog read-only and never changes it; when you rate a track, Music Library updates the catalog (see **Rate tracks**). Music Library must have imported your music first. To use a catalog somewhere else, set the `AURORA_NG_CATALOG` environment variable to its full path before starting the app.
 

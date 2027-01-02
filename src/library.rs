@@ -52,6 +52,57 @@ pub struct Album {
     pub added: Option<i64>,
 }
 
+impl Album {
+    /// Whether everything shown from the album's tags, and its cover, is the
+    /// same. Ratings, scores, ranks and charts are left out.
+    fn same_tags(&self, other: &Album) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.year == other.year
+            && self.publisher == other.publisher
+            && self.genre == other.genre
+            && self.cover == other.cover
+    }
+
+    /// Takes over what [`same_tags`](Self::same_tags) leaves out.
+    pub fn copy_metrics(&mut self, fresh: &Album) {
+        self.total_tracks = fresh.total_tracks;
+        self.rated_tracks = fresh.rated_tracks;
+        self.total_seconds = fresh.total_seconds;
+        self.rating = fresh.rating;
+        self.score = fresh.score;
+        self.rank = fresh.rank;
+        self.artist_rank = fresh.artist_rank;
+        self.loved_tracks = fresh.loved_tracks;
+        self.charts.clone_from(&fresh.charts);
+    }
+
+    /// Takes over what searches filled in, which the catalog does not have.
+    pub fn copy_search_values(&mut self, old: &Album) {
+        self.sound = old.sound;
+        self.vibe = old.vibe;
+        self.credit_group.clone_from(&old.credit_group);
+        self.added = old.added;
+    }
+}
+
+/// Whether two readings of the catalog have the same artists and albums with
+/// the same tags, in the same order.
+pub fn same_tags(old: &[Artist], new: &[Artist]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(old, new)| {
+            old.name == new.name
+                && old.flag == new.flag
+                && old.country == new.country
+                && old.albums.len() == new.albums.len()
+                && old
+                    .albums
+                    .iter()
+                    .zip(&new.albums)
+                    .all(|(old, new)| old.same_tags(new))
+        })
+}
+
 /// The charts Music Library matches the library against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chart {
@@ -166,6 +217,20 @@ impl Track {
     }
 }
 
+/// Finds a track of an album read again: by file, or by its place on the
+/// album when the file was renamed or moved.
+pub fn same_track<'a>(fresh: &'a [Track], old: &Track) -> Option<&'a Track> {
+    fresh
+        .iter()
+        .find(|track| track.path == old.path)
+        .or_else(|| {
+            old.number?;
+            fresh
+                .iter()
+                .find(|track| (track.disc, track.number) == (old.disc, old.number))
+        })
+}
+
 /// `%APPDATA%\com.local.musiclibrary\music-library.sqlite3`, unless
 /// `AURORA_NG_CATALOG` points somewhere else.
 pub fn catalog_path() -> Result<PathBuf, String> {
@@ -275,6 +340,19 @@ impl Catalog {
     /// Whether the catalog says which image is each album's cover.
     pub fn has_covers(&self) -> bool {
         self.has_covers
+    }
+
+    /// The newest import Music Library has finished. It counts one for every
+    /// change it reads from the files: new albums, tags, renames and ratings.
+    /// `None` when there is none.
+    pub fn latest_import(&self) -> Option<i64> {
+        self.connection
+            .query_row(
+                "SELECT id FROM import_runs WHERE status = 'completed' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok()
     }
 
     /// Stops a query running on this connection from another thread.
@@ -1133,6 +1211,69 @@ mod tests {
         // A zero rank means the album never charted there.
         let bad = albums.iter().find(|album| album.id == "bad").unwrap();
         assert!(bad.charts.is_empty());
+    }
+
+    #[test]
+    fn the_latest_import_is_the_newest_completed_one() {
+        let catalog = catalog(true);
+        // Without the table there is nothing to follow.
+        assert_eq!(catalog.latest_import(), None);
+        catalog
+            .connection
+            .execute_batch(
+                "CREATE TABLE import_runs (id INTEGER PRIMARY KEY, status TEXT);
+                 INSERT INTO import_runs VALUES (1, 'completed'), (2, 'completed'),
+                    (3, 'failed'), (4, 'running');",
+            )
+            .unwrap();
+        assert_eq!(catalog.latest_import(), Some(2));
+    }
+
+    #[test]
+    fn a_new_album_artist_differs_but_a_new_rating_does_not() {
+        let catalog = catalog(true);
+        let before = catalog.artists().unwrap();
+        let change = |sql: &str| {
+            catalog.connection.execute_batch(sql).unwrap();
+            catalog.artists().unwrap()
+        };
+
+        let rated = change(
+            "UPDATE albums SET effective_album_rating = 88, album_score = 19.2
+             WHERE id = 'thriller'",
+        );
+        assert!(same_tags(&before, &rated));
+        let mut album = before[0].albums[0].clone();
+        let fresh = rated[0]
+            .albums
+            .iter()
+            .find(|fresh| fresh.id == "thriller")
+            .unwrap();
+        album.copy_metrics(fresh);
+        assert_eq!((album.rating, album.score), (Some(88), Some(19.2)));
+
+        let retagged =
+            change("UPDATE albums SET album_artist_display = 'Jackson' WHERE id = 'bad'");
+        assert!(!same_tags(&before, &retagged));
+        assert_eq!(retagged.len(), 2);
+    }
+
+    #[test]
+    fn a_renamed_file_is_still_the_same_track() {
+        let catalog = catalog(true);
+        let old = catalog.tracks("thriller").unwrap();
+        catalog
+            .connection
+            .execute_batch("UPDATE tracks SET id = id + 10, file_path = 'E:\\' WHERE id = 1")
+            .unwrap();
+        let fresh = catalog.tracks("thriller").unwrap();
+        for old in &old {
+            assert_eq!(same_track(&fresh, old).unwrap().title, old.title);
+        }
+        // A track without a number is only known by its file.
+        let mut unnumbered = old[1].clone();
+        unnumbered.number = None;
+        assert!(same_track(&fresh, &unnumbered).is_none());
     }
 
     #[test]

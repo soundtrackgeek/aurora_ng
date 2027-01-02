@@ -39,6 +39,8 @@ use std::{
 
 const ROW_HEIGHT: Pixels = px(30.);
 const TICK: Duration = Duration::from_millis(250);
+/// How often to see whether Music Library has changed the catalog.
+const CATALOG_CHECK: Duration = Duration::from_secs(2);
 /// Keystrokes this close together build one search, like "pink f".
 const TYPE_AHEAD_WINDOW: Duration = Duration::from_millis(1000);
 /// A search starts once typing has paused this long, so it does not run for
@@ -207,6 +209,8 @@ struct RatingStatus {
 
 struct Loaded {
     catalog: Catalog,
+    /// [`Catalog::latest_import`] when the albums were read.
+    import: Option<i64>,
     search_values: search_help::CatalogValues,
     artists: Vec<Artist>,
     covers: Result<usize, String>,
@@ -234,6 +238,14 @@ pub struct AuroraApp {
     focus_handle: FocusHandle,
     load_state: LoadState,
     catalog: Option<Catalog>,
+    /// The import the shown albums are from; a newer one means they have to
+    /// be read again.
+    catalog_import: Option<i64>,
+    next_catalog_check: Instant,
+    /// Reads the changed catalog.
+    catalog_task: Option<Task<()>>,
+    /// The library changed after the shown search ran, so Enter runs it again.
+    search_outdated: bool,
     /// Every album artist in the catalog.
     library: Vec<Artist>,
     library_album_count: usize,
@@ -380,6 +392,31 @@ pub struct AuroraApp {
     star_hover: Option<(&'static str, i64, u8)>,
 }
 
+/// Reads every album from the catalog.
+fn load_library() -> Result<Loaded, String> {
+    let catalog = Catalog::open(&catalog_path()?)?;
+    // Before the albums: an import that finishes meanwhile is read next time.
+    let import = catalog.latest_import();
+    let artists = catalog.artists()?;
+    let search_values = search_help::CatalogValues::from_library(&artists);
+    let covers = if catalog.has_covers() {
+        Ok(artists
+            .iter()
+            .flat_map(|artist| &artist.albums)
+            .filter(|album| album.cover.is_some())
+            .count())
+    } else {
+        Err("This Music Library catalog does not list album covers.".to_owned())
+    };
+    Ok(Loaded {
+        catalog,
+        import,
+        search_values,
+        artists,
+        covers,
+    })
+}
+
 impl AuroraApp {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -406,26 +443,7 @@ impl AuroraApp {
         });
 
         // Reading 74k albums takes a moment, so it happens off the UI thread.
-        let loading = cx.background_executor().spawn(async move {
-            let catalog = Catalog::open(&catalog_path()?)?;
-            let artists = catalog.artists()?;
-            let search_values = search_help::CatalogValues::from_library(&artists);
-            let covers = if catalog.has_covers() {
-                Ok(artists
-                    .iter()
-                    .flat_map(|artist| &artist.albums)
-                    .filter(|album| album.cover.is_some())
-                    .count())
-            } else {
-                Err("This Music Library catalog does not list album covers.".to_owned())
-            };
-            Ok::<_, String>(Loaded {
-                catalog,
-                search_values,
-                artists,
-                covers,
-            })
-        });
+        let loading = cx.background_executor().spawn(async { load_library() });
         cx.spawn(async move |this, cx| {
             let result = loading.await;
             this.update(cx, |this, cx| this.finish_loading(result, cx))
@@ -470,6 +488,10 @@ impl AuroraApp {
             focus_handle,
             load_state: LoadState::Loading,
             catalog: None,
+            catalog_import: None,
+            next_catalog_check: Instant::now(),
+            catalog_task: None,
+            search_outdated: false,
             library: Vec::new(),
             library_album_count: 0,
             artists: Vec::new(),
@@ -562,10 +584,12 @@ impl AuroraApp {
         match result {
             Ok(Loaded {
                 catalog,
+                import,
                 search_values,
                 artists,
                 covers,
             }) => {
+                self.catalog_import = import;
                 self.covers_found = covers;
                 self.search_values = search_values;
                 self.catalog = Some(catalog);
@@ -589,6 +613,295 @@ impl AuroraApp {
             Err(error) => self.load_state = LoadState::Failed(error),
         }
         cx.notify();
+    }
+
+    // ── Catalog changes ─────────────────────────────────────────────────
+
+    /// Reads the library again in the background when Music Library has
+    /// changed the catalog: an album was added, retagged, renamed or rated.
+    fn tick_catalog(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.load_state, LoadState::Ready)
+            || self.catalog_task.is_some()
+            || self.saving_ratings()
+            || Instant::now() < self.next_catalog_check
+        {
+            return;
+        }
+        self.next_catalog_check = Instant::now() + CATALOG_CHECK;
+        let latest = self.catalog.as_ref().and_then(Catalog::latest_import);
+        if latest.is_none() || latest == self.catalog_import {
+            return;
+        }
+        let job = cx.background_executor().spawn(async { load_library() });
+        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                this.catalog_task = None;
+                this.next_catalog_check = Instant::now() + CATALOG_CHECK;
+                // After an error, or a rating given meanwhile, the next check
+                // tries again.
+                if let Ok(loaded) = result
+                    && !this.saving_ratings()
+                {
+                    this.show_changed_library(loaded, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn saving_ratings(&self) -> bool {
+        self.rating_running.is_some() || !self.rating_jobs.is_empty()
+    }
+
+    /// Shows a newer reading of the catalog without moving what is on screen.
+    fn show_changed_library(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+        let Loaded {
+            catalog,
+            import,
+            search_values,
+            artists: mut fresh,
+            covers,
+        } = loaded;
+        self.catalog = Some(catalog);
+        self.catalog_import = import;
+        self.covers_found = covers;
+        self.search_values = search_values;
+
+        let retagged = !crate::library::same_tags(&self.library, &fresh);
+        if retagged {
+            let old: HashMap<&str, &Album> = self
+                .library
+                .iter()
+                .flat_map(|artist| &artist.albums)
+                .map(|album| (album.id.as_str(), album))
+                .collect();
+            for album in fresh.iter_mut().flat_map(|artist| &mut artist.albums) {
+                if let Some(old) = old.get(album.id.as_str()) {
+                    album.copy_search_values(old);
+                }
+            }
+            self.library_album_count = fresh.iter().map(|artist| artist.albums.len()).sum();
+            self.library = fresh;
+            self.show_library_in_place(cx);
+        } else {
+            // Only ratings and the like: every album stays where it is, even
+            // when the wall is sorted by them.
+            let fresh: HashMap<&str, &Album> = fresh
+                .iter()
+                .flat_map(|artist| &artist.albums)
+                .map(|album| (album.id.as_str(), album))
+                .collect();
+            for album in self
+                .library
+                .iter_mut()
+                .chain(self.artists.iter_mut())
+                .flat_map(|artist| &mut artist.albums)
+            {
+                if let Some(fresh) = fresh.get(album.id.as_str()) {
+                    album.copy_metrics(fresh);
+                }
+            }
+        }
+        self.reload_tracks(retagged, cx);
+        // Ratings Music Library has not read yet still count.
+        let pending: HashSet<String> = self
+            .pending_ratings
+            .iter()
+            .map(|pending| pending.album_id.clone())
+            .collect();
+        for album_id in pending {
+            self.project_album_from_loaded_tracks(&album_id);
+        }
+        cx.notify();
+    }
+
+    /// Shows the changed library where the old one was: the same search
+    /// results, selection, open details, covers and scroll position.
+    fn show_library_in_place(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_album_id();
+        let details_were_open = self.open_album.is_some();
+        // The album at the top of the wall, and which of its items is there.
+        let top = self.wall_list.logical_scroll_top();
+        let top_item = (self.album_count > 0 && top.item_ix < self.wall_item_count())
+            .then(|| self.wall_item(top.item_ix));
+        let top_is_header = matches!(top_item, Some(WallItem::Row(row))
+            if matches!(self.wall_rows.get(row), Some(WallRow::Header { .. })));
+        let top_album = top_item.map(|_| {
+            let (artist, album) = self.wall_album(self.top_wall_album());
+            self.artists[artist].albums[album].id.clone()
+        });
+        // Covers are kept by wall position, which may change.
+        let covers: Vec<_> = std::mem::take(&mut self.covers)
+            .into_iter()
+            .filter(|(ix, _)| *ix < self.album_count)
+            .map(|(ix, cover)| {
+                let (artist, album) = self.wall_album(ix);
+                let album = &self.artists[artist].albums[album];
+                (album.id.clone(), album.cover.clone(), cover)
+            })
+            .collect();
+
+        // A search keeps its albums until it is run again, so none disappears
+        // while you look at it.
+        let shown: Option<HashSet<String>> = self.filtered.then(|| {
+            self.artists
+                .iter()
+                .flat_map(|artist| &artist.albums)
+                .map(|album| album.id.clone())
+                .collect()
+        });
+        let artists = self.matching_artists(shown.as_ref());
+        self.search_outdated = self.search.is_some();
+        self.set_artists(artists);
+        self.update_wall_order();
+        self.forget_wall();
+
+        let positions: HashMap<&str, (usize, usize)> = self
+            .artists
+            .iter()
+            .enumerate()
+            .flat_map(|(artist_ix, artist)| {
+                artist
+                    .albums
+                    .iter()
+                    .enumerate()
+                    .map(move |(album_ix, album)| (album.id.as_str(), (artist_ix, album_ix)))
+            })
+            .collect();
+        let find = |id: &str| positions.get(id).copied();
+        let mut kept = HashMap::new();
+        for (id, path, cover) in covers {
+            let place = find(&id)
+                .filter(|&(artist, album)| self.artists[artist].albums[album].cover == path);
+            match (cover, place) {
+                (cover @ Cover::Ready { .. }, Some((artist, album))) => {
+                    kept.insert(self.wall_index(artist, album), cover);
+                }
+                // A cover still loading reports to its old position, so it
+                // starts over.
+                (
+                    Cover::Ready { image, .. }
+                    | Cover::Loading {
+                        previous: Some(image),
+                        ..
+                    },
+                    _,
+                ) => self.stale_images.push(image),
+                _ => {}
+            }
+        }
+        let selection = selected.as_deref().and_then(find);
+        let top_place = top_album.as_deref().and_then(find);
+        self.covers = kept;
+
+        match selection {
+            Some((artist, album)) => {
+                self.selected_artist = Some(artist);
+                self.selected_album = Some(album);
+                if details_were_open {
+                    self.open_album = Some(self.wall_index(artist, album));
+                    self.reset_wall_items();
+                }
+            }
+            None if !self.artists.is_empty() => self.select_artist(0, cx),
+            None => {
+                self.selected_artist = None;
+                self.select_album(0, cx);
+            }
+        }
+
+        if let Some((artist, album)) = top_place {
+            let row = self.row_of(self.wall_index(artist, album));
+            let item_ix = match top_item {
+                Some(WallItem::Details) if self.details_row() == Some(row) => row + 1,
+                _ if top_is_header
+                    && row > 0
+                    && matches!(self.wall_rows[row - 1], WallRow::Header { .. }) =>
+                {
+                    self.row_item(row - 1)
+                }
+                _ => self.row_item(row),
+            };
+            self.wall_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: top.offset_in_item,
+            });
+        }
+    }
+
+    /// Reads the open album's and the playing album's tracks again: their
+    /// tags may have changed, and their files may have been renamed.
+    fn reload_tracks(&mut self, retagged: bool, cx: &mut Context<Self>) {
+        let selected = self.selected_album_id();
+        let read = |id: &str| -> Option<Vec<Track>> {
+            let tracks = self.catalog.as_ref()?.tracks(id).ok()?;
+            (!tracks.is_empty()).then_some(tracks)
+        };
+        let open = selected.as_deref().and_then(read);
+        let queue_id = self.queue.first().map(|track| track.album_id.clone());
+        let playing = queue_id.as_deref().and_then(read);
+
+        if let Some(mut tracks) = open {
+            for old in &self.tracks {
+                let id = crate::library::same_track(&tracks, old).map(|track| track.id);
+                if let Some(track) = tracks.iter_mut().find(|track| Some(track.id) == id) {
+                    track.popular = old.popular;
+                }
+            }
+            self.selected_track = self
+                .selected_track
+                .and_then(|ix| self.tracks.get(ix))
+                .and_then(|old| crate::library::same_track(&tracks, old))
+                .map(|track| track.id)
+                .and_then(|id| tracks.iter().position(|track| track.id == id));
+            self.tracks = tracks;
+            self.tracks_error = None;
+            if retagged
+                && let Some(artist) = self.selected_artist
+                && let Some(album_id) = selected
+            {
+                self.load_popularity(self.artists[artist].name.clone(), album_id, cx);
+            }
+        }
+
+        if let Some(tracks) = playing {
+            let old_path = self.current_track().map(|track| track.path.clone());
+            for queued in &mut self.queue {
+                if let Some(track) = crate::library::same_track(&tracks, queued) {
+                    let popular = queued.popular;
+                    *queued = track.clone();
+                    queued.popular = popular;
+                }
+            }
+            let new_path = self.current_track().map(|track| track.path.clone());
+            if let (Some(old_path), Some(new_path)) = (old_path, new_path)
+                && old_path != new_path
+            {
+                // The same sound under another name.
+                if let Some((path, _)) = &mut self.waveform
+                    && *path == old_path
+                {
+                    path.clone_from(&new_path);
+                }
+                if let Some((path, _)) = &mut self.sound_map
+                    && *path == old_path
+                {
+                    *path = new_path;
+                }
+                self.load_waveform(cx);
+            }
+            if let Some(album) = self
+                .library
+                .iter()
+                .flat_map(|artist| &artist.albums)
+                .find(|album| Some(&album.id) == queue_id.as_ref())
+            {
+                self.queue_album = album.title.clone().into();
+                self.queue_genre.clone_from(&album.genre);
+            }
+        }
+        self.show_known_values();
     }
 
     // ── Settings ────────────────────────────────────────────────────────
@@ -795,7 +1108,9 @@ impl AuroraApp {
         let query = self.search_text(cx).trim().to_owned();
         match &self.search_state {
             SearchState::Searching(running) if *running == query => return false,
-            SearchState::Idle if self.search.as_deref().unwrap_or("") == query => {
+            SearchState::Idle
+                if self.search.as_deref().unwrap_or("") == query && !self.search_outdated =>
+            {
                 self.search_task = None;
                 return false;
             }
@@ -942,12 +1257,9 @@ impl AuroraApp {
             .update(cx, |input, cx| input.select_all_text(cx));
     }
 
-    /// Shows the albums with these ids, or every album. The selected album
-    /// stays selected, with its details open, when it is still shown.
-    fn show_matches(&mut self, ids: Option<&HashSet<String>>, cx: &mut Context<Self>) {
-        let selected_id = self.selected_album_id();
-        let details_were_open = self.open_album.is_some();
-        let artists = match ids {
+    /// The library's albums with these ids, or all of them, by artist.
+    fn matching_artists(&self, ids: Option<&HashSet<String>>) -> Vec<Artist> {
+        match ids {
             None => self.library.clone(),
             Some(ids) => self
                 .library
@@ -968,7 +1280,16 @@ impl AuroraApp {
                     })
                 })
                 .collect(),
-        };
+        }
+    }
+
+    /// Shows the albums with these ids, or every album. The selected album
+    /// stays selected, with its details open, when it is still shown.
+    fn show_matches(&mut self, ids: Option<&HashSet<String>>, cx: &mut Context<Self>) {
+        let selected_id = self.selected_album_id();
+        let details_were_open = self.open_album.is_some();
+        self.search_outdated = false;
+        let artists = self.matching_artists(ids);
         self.filtered = ids.is_some();
         self.set_artists(artists);
         self.update_wall_order();
@@ -1858,6 +2179,7 @@ impl AuroraApp {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.tick_ratings(cx);
+        self.tick_catalog(cx);
         let (Ok(audio), Some(ix)) = (&self.audio, self.current) else {
             return;
         };

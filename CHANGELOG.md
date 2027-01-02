@@ -2,6 +2,17 @@
 
 All notable changes to Aurora NG are documented here. The project follows [Semantic Versioning](https://semver.org).
 
+## [0.36.2] - 2027-01-02
+
+### Fixed
+
+- **Changes made in Aurora or Music Library show without a restart**: Aurora NG read the library only when it started, so an album retagged later kept its old album artist, title, year, genre, publisher and cover. It now reads the library again within a few seconds of Music Library picking up a change, and adds new albums and removes deleted ones too. The open album, its details and the scroll position stay as they are.
+- **Renamed files keep playing**: after **Rename to match tags** in Aurora, the open and the playing album use the new file names.
+
+### Changed
+
+- While a search is shown, its albums stay until the search is run again, so a retagged album does not disappear while you look at it. Press Enter in the search box to search the changed library.
+
 ## [0.36.1] - 2026-12-28
 
 ### Fixed
